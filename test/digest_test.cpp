@@ -88,6 +88,32 @@ TEST(Digest, Base64RejectsMalformed) {
     EXPECT_FALSE(base64_decode("Zm9v!A==").has_value());
     EXPECT_FALSE(base64_decode("Zm 9v").has_value());
     EXPECT_FALSE(base64_decode("=Zm9").has_value());
+    // Padding only at the end, and at most two characters of it.
+    EXPECT_FALSE(base64_decode("Zm=v").has_value());
+    EXPECT_FALSE(base64_decode("Zg==Zm9v").has_value());
+    EXPECT_FALSE(base64_decode("Z===").has_value());
+    EXPECT_FALSE(base64_decode("====").has_value());
+    // No whitespace around the value, which OpenSSL's decoder would skip.
+    EXPECT_FALSE(base64_decode(" Zm9").has_value());
+    EXPECT_FALSE(base64_decode("Zm9\n").has_value());
+    EXPECT_FALSE(base64_decode("Zm9v\r\n  ").has_value());
+}
+
+TEST(Digest, HmacSha256EmptyKeyAndData) {
+    EXPECT_EQ(hex(hmac_sha256("", "")),
+              "b613679a0814d9ec772f95d778c35fc5ff1697c493715653c6c712144292c5ad");
+}
+
+TEST(Digest, Base64LongInputRoundTrips) {
+    // Longer than one encoder chunk (3 MiB), and not a multiple of 3.
+    std::string bytes(3 * 1024 * 1024 + 5, '\0');
+    for (std::size_t i = 0; i < bytes.size(); ++i) {
+        bytes[i] = static_cast<char>(i * 131 + 7);
+    }
+    auto encoded = base64_encode(bytes);
+    EXPECT_EQ(encoded.size(), 4 * ((bytes.size() + 2) / 3));
+    EXPECT_EQ(encoded.find('='), encoded.size() - 1);
+    EXPECT_EQ(base64_decode(encoded), bytes);
 }
 
 TEST(Digest, BinaryInput) {

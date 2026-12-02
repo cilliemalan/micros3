@@ -32,9 +32,13 @@ Tags are `latest` and each release, such as `v0.1`.
 
 ## Build from source
 
-Install CMake 3.20 or newer, Git, a C/C++17 compiler, and Node.js with pnpm
-(run `corepack enable` once). The build also compiles the web UI in `ui/`. The
-first configure downloads the third-party libraries with CMake `FetchContent`.
+Install CMake 3.20 or newer, Git, a C/C++17 compiler, OpenSSL 3.0 or newer
+with its development files and static libraries (for example `libssl-dev` on
+Debian and Ubuntu, or `openssl-dev openssl-libs-static` on Alpine), and Node.js
+with pnpm (run `corepack enable` once). The build also compiles the web UI in
+`ui/`. The first configure downloads the other third-party libraries with CMake
+`FetchContent`. On Linux the binary is linked statically; configure with
+`-DMICROS3_STATIC=OFF` to link dynamically instead.
 
 ```sh
 cmake -B ooo -DCMAKE_BUILD_TYPE=Release

@@ -38,6 +38,6 @@ target_link_libraries(libmicros3
         pugixml::pugixml
     PRIVATE
         uwebsockets
-        mbedcrypto
+        OpenSSL::Crypto
         zlibstatic
 )

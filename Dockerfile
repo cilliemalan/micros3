@@ -2,8 +2,10 @@
 FROM alpine:3.22 AS build
 # Node.js and pnpm build the web UI (docs/UI.md, UI8). Alpine packages
 # Node.js without corepack, so corepack comes from npm. It fetches the pnpm
-# that ui/package.json pins in packageManager.
+# that ui/package.json pins in packageManager. OpenSSL is the static Alpine
+# package (design.md, TLS3).
 RUN apk add --no-cache build-base cmake git linux-headers nodejs npm \
+        openssl-dev openssl-libs-static \
     && npm install -g corepack \
     && corepack enable
 ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0

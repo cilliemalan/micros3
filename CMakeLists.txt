@@ -50,7 +50,8 @@ target_compile_definitions(uwebsockets INTERFACE UWS_NO_ZLIB)
 target_link_libraries(uwebsockets INTERFACE usockets)
 
 # Third-party libraries (design.md, "Third-party libraries"). Each is pinned
-# and built as a static library with its tests and programs turned off.
+# and built as a static library with its tests and programs turned off,
+# except OpenSSL, which comes from the system (below).
 
 # SQLite: the amalgamation has no build system, so build sqlite3.c here.
 FetchContent_Declare(
@@ -127,20 +128,22 @@ if(NOT WIN32)
     target_compile_definitions(zlibstatic PRIVATE HAVE_UNISTD_H)
 endif()
 
-set(ENABLE_TESTING OFF CACHE BOOL "Disable Mbed TLS tests" FORCE)
-set(ENABLE_PROGRAMS OFF CACHE BOOL "Disable Mbed TLS programs" FORCE)
-set(GEN_FILES OFF CACHE BOOL "Use Mbed TLS's committed generated files" FORCE)
-set(USE_STATIC_MBEDTLS_LIBRARY ON CACHE BOOL "Static Mbed TLS" FORCE)
-set(USE_SHARED_MBEDTLS_LIBRARY OFF CACHE BOOL "No shared Mbed TLS" FORCE)
-set(DISABLE_PACKAGE_CONFIG_AND_INSTALL ON CACHE BOOL "Disable Mbed TLS install" FORCE)
-set(MBEDTLS_FATAL_WARNINGS OFF CACHE BOOL "Do not fail on Mbed TLS warnings" FORCE)
-FetchContent_Declare(
-    mbedtls
-    GIT_REPOSITORY https://github.com/Mbed-TLS/mbedtls.git
-    GIT_TAG mbedtls-3.6.8
-    GIT_SHALLOW TRUE
-)
-FetchContent_MakeAvailable(mbedtls)
+# Static link (design.md, D4): with musl on the Alpine builder the binary runs
+# in a `FROM scratch` image. Windows and macOS have no fully static linking.
+# Defined here because it also picks OpenSSL's static libraries.
+if(WIN32 OR APPLE)
+    set(MICROS3_STATIC_DEFAULT OFF)
+else()
+    set(MICROS3_STATIC_DEFAULT ON)
+endif()
+option(MICROS3_STATIC "Link the micros3 executable statically" ${MICROS3_STATIC_DEFAULT})
+
+# OpenSSL (design.md, TLS3): digests, HMAC and base64, and later TLS. It comes
+# from the system, not FetchContent; in Docker it is Alpine's static package.
+if(MICROS3_STATIC AND NOT (WIN32 OR APPLE))
+    set(OPENSSL_USE_STATIC_LIBS TRUE)
+endif()
+find_package(OpenSSL 3.0 REQUIRED COMPONENTS Crypto)
 
 set(BUILD_GMOCK OFF CACHE BOOL "Disable Google Mock" FORCE)
 set(INSTALL_GTEST OFF CACHE BOOL "Disable GoogleTest installation" FORCE)

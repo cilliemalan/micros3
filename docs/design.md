@@ -47,11 +47,11 @@ The verifier has offline unit tests (`pnpm test:unit`, 234 tests). They use a Si
 
 ## Architecture
 
-MicroS3 is one C++17 executable, `micros3`, built by the existing CMake project. It has two listeners on one uWebSockets event loop: the S3 API on port 3923 and the web UI on port 3924 (see Web UI). All third-party code is downloaded by CMake, as the next section describes.
+MicroS3 is one C++17 executable, `micros3`, built by the existing CMake project. It has two listeners on one uWebSockets event loop: the S3 API on port 3923 and the web UI on port 3924 (see Web UI). Both serve plain HTTP, or both serve HTTPS when a certificate is configured (see TLS). Third-party code is downloaded by CMake, except OpenSSL, which comes from the system, as the next section describes.
 
 ### Third-party libraries
 
-CMake downloads each third-party library with `FetchContent`, as it already does for uWebSockets and GoogleTest. Nothing is vendored. Each library is pinned to an exact tag, or to a URL with a hash. The new libraries are built as static libraries, with their tests and command-line programs turned off.
+CMake downloads each third-party library except OpenSSL with `FetchContent`, as it already does for uWebSockets and GoogleTest. Nothing is vendored. Each library is pinned to an exact tag, or to a URL with a hash. The new libraries are built as static libraries, with their tests and command-line programs turned off.
 
 | Library | Used for | Pin |
 | --- | --- | --- |
@@ -59,17 +59,20 @@ CMake downloads each third-party library with `FetchContent`, as it already does
 | SQLite | metadata store | `https://www.sqlite.org/2026/sqlite-amalgamation-3540100.zip` (3.54.1), `URL_HASH SHA3_256=92281c86e2957f9b9305890f9ac04204caa7b677cc868dc326d942689df28e30` |
 | nlohmann/json | JSON for the `headers` column | GitHub `nlohmann/json` v3.12.0 |
 | pugixml | parsing XML request bodies | GitHub `zeux/pugixml` v1.16 |
-| Mbed TLS | MD5, SHA-256, HMAC-SHA256 for SigV4, base64 | GitHub `Mbed-TLS/mbedtls` mbedtls-3.6.8 (3.6 branch) |
+| OpenSSL | TLS for both listeners (see TLS); MD5, SHA-256, HMAC-SHA256 for SigV4, base64 | System package, `find_package(OpenSSL 3.0 REQUIRED)`, not pinned (see below) |
 | zlib | CRC32 | GitHub `madler/zlib` v1.3.1 |
 | GoogleTest | tests | GitHub `google/googletest` v1.17.0 (existing) |
 
 If the installed CMake cannot check a `SHA3_256` hash, raise `cmake_minimum_required` rather than drop the hash.
 
-Three configuration options, each set by a flag or an environment variable:
+OpenSSL is the one exception to FetchContent (TLS3). It replaced Mbed TLS so that TLS and the digests share one crypto library, and uSockets supports it directly. It is not built from a pinned source, because building OpenSSL needs Perl and its own configure system, and it takes longer than the rest of the build together. It comes from the system instead, version 3.0 or later: under `MICROS3_STATIC` the static libraries are linked, and in Docker they are Alpine's `openssl-dev` and `openssl-libs-static`, so the binary stays static. Security fixes therefore arrive with the system or the Alpine package, not with a pin change.
+
+Configuration options, each set by a flag or an environment variable:
 
 - `--data-dir <path>`, or `MICROS3_DATA_DIR`. Default `./data`.
 - `--port <n>`, or `MICROS3_PORT`. Default `3923`. The S3 API.
 - `--ui-port <n>`, or `MICROS3_UI_PORT`. Default `3924`. The web UI. It must differ from `--port`, or startup is a usage error.
+- `--tls-cert <path>` and `--tls-key <path>`, or `MICROS3_TLS_CERT_FILE` and `MICROS3_TLS_KEY_FILE`. No default. When both are set, both ports serve HTTPS (see TLS).
 
 Command-line flags take precedence over environment variables, which take precedence over the defaults. Docker sets the environment variables, so the container needs no arguments. Credentials are not flags. They come only from `MICROS3_ACCESS_KEY_ID` and `MICROS3_SECRET_ACCESS_KEY`, defaulting to `test` and `test`, so secrets stay out of the process list.
 
@@ -77,7 +80,7 @@ The executable is linked statically (`-static`) against musl, so it needs no lib
 
 Request path on the S3 port, in order:
 
-1. HTTP layer (uWebSockets) accepts the connection and reads the body as a stream.
+1. HTTP layer (uWebSockets) accepts the connection, completes the TLS handshake when a certificate is configured, and reads the body as a stream.
 2. Router splits the path-style URL into bucket, key and query, and selects the operation from the method and subresource (`?uploads`, `?uploadId=`, `?cors`, `?encryption`, `?location`, `?list-type=2`). Unsupported subresources and out-of-scope operations return `NotImplemented` (501).
 3. Auth checks the SigV4 header signature against the configured credentials, and checks `x-amz-content-sha256` against the SHA-256 of the body. Unsigned requests are rejected, except CORS preflight `OPTIONS`, which carries no signature.
 4. Operation handler validates the request and reads or writes the store.
@@ -142,7 +145,7 @@ Every request on the S3 port follows this path. Requests on the UI port take the
                        Store (SQLite and blobs)
 ```
 
-Both listeners run on the same event loop and thread, each with its own `http::Service`. If either port fails to bind, startup logs the error and exits with status 1.
+Both listeners run on the same event loop and thread, each with its own `http::Service`. If either port fails to bind, startup logs the error and exits with status 1. With a certificate configured, both are TLS listeners (`https://` in place of `http://` above), on the same ports.
 
 ## Web UI
 
@@ -152,10 +155,10 @@ A browser console to browse and administer buckets and objects. Its full design 
 | --- | --- |
 | UI1 | The UI listens on its own port, default `3924`, set by `--ui-port <n>` or `MICROS3_UI_PORT`. It must differ from the S3 port. It is not served on the S3 port. |
 | UI2 | No authentication and no signing in the browser. The UI has its own JSON API under `/api/` on the UI port, which calls the store directly. The guards in UI6 still apply. |
-| UI3 | Plain HTTP. TLS and reverse proxies are the user's concern. |
+| UI3 | Plain HTTP, or HTTPS on both ports when a certificate is configured (see TLS). Reverse proxies are the user's concern. |
 | UI4 | The frontend is a Vite and React project, built with pnpm during the CMake build and embedded in the executable, which stays one static file. |
 | UI5 | Always on. To run without the UI, do not publish its port, for example `docker run -p 3923:3923`. |
-| UI6 | Request guards on every UI request, before routing. `Host` must be `localhost` or an IP address, with the UI port if a port is given. `POST`, `PUT` and `DELETE` must carry no `Origin` other than `http://` plus `Host`. Refusals are 403 `AccessForbidden`. This stops DNS rebinding and requests from other pages. It is not authentication. |
+| UI6 | Request guards on every UI request, before routing. `Host` must be `localhost`, a name ending in `.localhost`, or an IP address, with any port (amended by TLS7). `POST`, `PUT` and `DELETE` must carry no `Origin` other than the listener's scheme (`http://` or `https://`) plus `Host`. Refusals are 403 `AccessForbidden`. This stops DNS rebinding and requests from other pages. It is not authentication. |
 | UI7 | Metadata edits change the stored headers on the object row in place. The blob, ETag and last-modified time stay the same. This differs from S3 on purpose. |
 | UI8 | Node.js and pnpm are required to build, as the verifier already requires them. CMake runs pnpm itself. |
 
@@ -167,6 +170,42 @@ Request order on the UI port:
 4. API handlers call the shared store functions (`buckets::*`, `objects::*`, `cors::*`, `uploads::*`) and answer with JSON errors that use the S3 codes and statuses.
 
 The UI port is not signed, so its protection is network reach and the guards. The S3 port, SigV4 and `verify` are unaffected by it.
+
+## TLS
+
+Optional HTTPS on both ports, so the emulator can run with a development certificate, such as the .NET developer certificate that Aspire gives a container. MicroS3 is a development tool, so this is development-grade TLS. Without a certificate nothing changes. The steps are in [todo.md](todo.md), under "TLS". The owner's decisions:
+
+| # | Decision |
+| --- | --- |
+| TLS1 | Both ports, one certificate. When a certificate is configured, the S3 port and the UI port both serve HTTPS with it. |
+| TLS2 | Replace, not add. With a certificate, each port serves only HTTPS. Without one, each serves plain HTTP. There are no extra ports, and the default ports, `EXPOSE` and the image stay the same. |
+| TLS3 | OpenSSL, through uSockets' OpenSSL backend. OpenSSL also replaces Mbed TLS for MD5, SHA-256, HMAC-SHA256 and base64, so there is one crypto library. It comes from the system through `find_package(OpenSSL)` (3.0 or later), and in Docker from Alpine's static package. |
+| TLS4 | Always compiled in. There is no build option. A certificate in the configuration turns HTTPS on at runtime, so one image serves both cases. |
+| TLS5 | Development-grade only. No certificate reload, client certificates, TLS version or cipher settings, HTTP to HTTPS redirect, or SNI. OpenSSL defaults, TLS 1.2 or later. |
+| TLS6 | Two PEM paths: `--tls-cert` and `--tls-key`, or `MICROS3_TLS_CERT_FILE` and `MICROS3_TLS_KEY_FILE`. Both or neither. The key is unencrypted PEM; no PFX and no key password. |
+| TLS7 | Relaxed UI host guard. `Host` may be `localhost`, a name ending in `.localhost`, or an IP address, with any port. `Origin` is compared against the listener's scheme plus `Host`. |
+| TLS8 | A bad certificate stops startup. It never falls back to plain HTTP. |
+| TLS9 | No Aspire documentation or package. Aspire's `WithHttpsDeveloperCertificate()` and certificate configuration callback map the certificate and key paths onto the two variables in TLS6. |
+| TLS10 | Windows is best effort: it should build where `find_package(OpenSSL)` finds OpenSSL, but it is not tested. |
+
+### Configuration
+
+| Setting | Flag | Environment variable | Default |
+| --- | --- | --- | --- |
+| Certificate chain (PEM) | `--tls-cert <path>` | `MICROS3_TLS_CERT_FILE` | none |
+| Private key (unencrypted PEM) | `--tls-key <path>` | `MICROS3_TLS_KEY_FILE` | none |
+
+The usual precedence applies, flag over environment variable, and an empty variable counts as unset. Both set turns HTTPS on for both ports. Neither set keeps plain HTTP. Only one set is a usage error with exit status 2. These are the files Aspire writes for a container with no certificate password, and what `dotnet dev-certs https --export-path <file>.pem --format PEM --no-password` and mkcert produce.
+
+### Startup and failure
+
+Before listening, the server loads the certificate and key with OpenSSL and checks that both parse and that the key matches the certificate. A missing or unreadable file, a file that does not parse, or a mismatched key is reported with the path and reason, and the process exits with status 1 (TLS8). It never falls back to plain HTTP, since a client expecting HTTPS would otherwise see confusing errors, and uSockets reports a bad certificate poorly. The startup line names the scheme of each listener, for example `Listening on https://localhost:3923 (S3) and https://localhost:3924 (UI)`.
+
+A client that fails the handshake, or speaks plain HTTP to a TLS port, loses only its own connection.
+
+### Scope
+
+This is development-grade TLS (TLS5): OpenSSL's defaults, TLS 1.2 or later, one certificate, read once at startup. There is no reload, no client certificate, no version or cipher setting, no redirect from HTTP, and no SNI. The UI sends no HSTS header, because the same host and port may serve plain HTTP on another run. SigV4 and the UI guards work the same over either scheme, except that the UI's `Origin` check uses the listener's scheme (TLS7).
 
 ## Storage design
 

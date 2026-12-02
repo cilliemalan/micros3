@@ -1,6 +1,6 @@
 #pragma once
 
-// Hashes, HMAC, CRC32 and base64, wrapping Mbed TLS and zlib.
+// Hashes, HMAC, CRC32 and base64, wrapping OpenSSL and zlib.
 //
 // The streaming classes (Md5, Sha256, Crc32) let a request body be hashed as
 // it arrives, without buffering it.
