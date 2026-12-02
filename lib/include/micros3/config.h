@@ -12,6 +12,8 @@
 // MICROS3_ACCESS_KEY_ID and MICROS3_SECRET_ACCESS_KEY (default test/test),
 // so secrets never appear in the process list.
 
+#include "micros3/tls.h"
+
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -27,10 +29,7 @@ inline constexpr const char *kDefaultAccessKeyId = "test";
 inline constexpr const char *kDefaultSecretAccessKey = "test";
 
 // PEM paths for HTTPS: the certificate chain and its unencrypted private key.
-struct TlsFiles {
-    std::string cert_file;
-    std::string key_file;
-};
+using TlsFiles = tls::Files;
 
 struct Config {
     std::string data_dir = kDefaultDataDir;

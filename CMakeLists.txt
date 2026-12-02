@@ -19,13 +19,20 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(uwebsockets)
 
+# uSockets with its OpenSSL backend (design.md, TLS3 and TLS4): TLS is always
+# compiled in and turned on at runtime by a certificate. OpenSSL itself is
+# found below, with the other system libraries.
 file(GLOB USOCKETS_SOURCES CONFIGURE_DEPENDS
     "${uwebsockets_SOURCE_DIR}/uSockets/src/*.c"
     "${uwebsockets_SOURCE_DIR}/uSockets/src/eventing/*.c"
+    "${uwebsockets_SOURCE_DIR}/uSockets/src/crypto/*.c"
+    "${uwebsockets_SOURCE_DIR}/uSockets/src/crypto/*.cpp"
 )
 add_library(usockets STATIC ${USOCKETS_SOURCES})
 target_include_directories(usockets PUBLIC "${uwebsockets_SOURCE_DIR}/uSockets/src")
-target_compile_definitions(usockets PUBLIC LIBUS_NO_SSL)
+target_compile_definitions(usockets PUBLIC LIBUS_USE_OPENSSL)
+# Its optional DH parameter loading uses APIs deprecated in OpenSSL 3.0.
+target_compile_definitions(usockets PRIVATE OPENSSL_SUPPRESS_DEPRECATED)
 
 if(WIN32 OR ANDROID)
     set(BUILD_TESTING OFF CACHE BOOL "Disable dependency tests" FORCE)
@@ -138,12 +145,14 @@ else()
 endif()
 option(MICROS3_STATIC "Link the micros3 executable statically" ${MICROS3_STATIC_DEFAULT})
 
-# OpenSSL (design.md, TLS3): digests, HMAC and base64, and later TLS. It comes
-# from the system, not FetchContent; in Docker it is Alpine's static package.
+# OpenSSL (design.md, TLS3): digests, HMAC and base64, and TLS through
+# uSockets. It comes from the system, not FetchContent; in Docker it is
+# Alpine's static package.
 if(MICROS3_STATIC AND NOT (WIN32 OR APPLE))
     set(OPENSSL_USE_STATIC_LIBS TRUE)
 endif()
-find_package(OpenSSL 3.0 REQUIRED COMPONENTS Crypto)
+find_package(OpenSSL 3.0 REQUIRED COMPONENTS Crypto SSL)
+target_link_libraries(usockets PUBLIC OpenSSL::SSL OpenSSL::Crypto)
 
 set(BUILD_GMOCK OFF CACHE BOOL "Disable Google Mock" FORCE)
 set(INSTALL_GTEST OFF CACHE BOOL "Disable GoogleTest installation" FORCE)

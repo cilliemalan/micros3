@@ -22,6 +22,7 @@ add_library(libmicros3 STATIC
     sigv4.cpp
     staged_body.cpp
     store.cpp
+    tls.cpp
     uploads.cpp
     ui_api.cpp
     url.cpp
@@ -38,6 +39,7 @@ target_link_libraries(libmicros3
         pugixml::pugixml
     PRIVATE
         uwebsockets
+        OpenSSL::SSL
         OpenSSL::Crypto
         zlibstatic
 )

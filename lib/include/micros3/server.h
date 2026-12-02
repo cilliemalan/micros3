@@ -9,12 +9,17 @@
 // Each request's body is streamed to its Exchange chunk by chunk. Every
 // response carries x-amz-request-id. Responses to HEAD, and 204 and 304
 // responses, are sent without a body.
+//
+// Without TLS files every listener serves plain HTTP. With them every listener
+// serves HTTPS only (design.md, TLS1 and TLS2).
 
 #include "micros3/http.h"
+#include "micros3/tls.h"
 
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <vector>
 
 namespace micros3 {
@@ -37,14 +42,23 @@ public:
     // each listener, or 0 for each one that failed. If any listener fails,
     // none is served and run() returns false. Throws std::invalid_argument
     // when the number of ports differs from the number of services.
+    //
+    // With `tls`, every listener serves HTTPS with that certificate and key.
+    // They are checked with tls::check() first, and a problem throws
+    // std::runtime_error with its message before anything listens.
     bool run(const std::vector<std::uint16_t> &ports,
-             const std::function<void(const std::vector<int> &)> &on_listen);
+             const std::function<void(const std::vector<int> &)> &on_listen,
+             const std::optional<tls::Files> &tls = std::nullopt);
 
     // Stops a running server, closing every connection. Thread-safe. When
     // called before run() has started, run() returns as soon as it listens.
     void stop();
 
 private:
+    template <bool SSL>
+    bool run_apps(const std::vector<std::uint16_t> &ports,
+                  const std::function<void(const std::vector<int> &)> &on_listen, const tls::Files *tls);
+
     std::vector<http::Service *> services_;
     std::atomic<void *> loop_{nullptr};
     std::atomic<bool> stop_requested_{false};

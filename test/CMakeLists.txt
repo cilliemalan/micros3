@@ -11,10 +11,11 @@ add_executable(testmicros3
     server_test.cpp
     sigv4_test.cpp
     store_test.cpp
+    tls_test.cpp
     ui_api_test.cpp
     ui_assets_test.cpp
     ui_test.cpp
     uploads_test.cpp
     xml_test.cpp
 )
-target_link_libraries(testmicros3 PRIVATE libmicros3 GTest::gtest_main)
+target_link_libraries(testmicros3 PRIVATE libmicros3 OpenSSL::SSL OpenSSL::Crypto GTest::gtest_main)
