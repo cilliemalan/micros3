@@ -27,6 +27,13 @@ int main(int argc, char **argv) {
         return 2;
     }
     const config::Config cfg = std::get<config::Config>(parsed);
+    if (cfg.tls) {
+        // TLS listeners arrive in T4 (docs/todo.md). Until then, refuse rather
+        // than fall back to plain HTTP (TLS8).
+        std::cerr << program << ": HTTPS is not supported by this build yet (certificate " << cfg.tls->cert_file
+                  << ")" << std::endl;
+        return 1;
+    }
 
     std::unique_ptr<micros3::Store> store;
     try {

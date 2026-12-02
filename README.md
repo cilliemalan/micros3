@@ -61,8 +61,12 @@ ooo/micros3 --data-dir ./data --port 3923
 | Data directory | `--data-dir <path>` | `MICROS3_DATA_DIR` | `./data` |
 | S3 port | `--port <n>` | `MICROS3_PORT` | `3923` |
 | UI port | `--ui-port <n>` | `MICROS3_UI_PORT` | `3924` |
+| TLS certificate chain (PEM) | `--tls-cert <path>` | `MICROS3_TLS_CERT_FILE` | none |
+| TLS private key (unencrypted PEM) | `--tls-key <path>` | `MICROS3_TLS_KEY_FILE` | none |
 
-Flags take precedence over environment variables. The data directory holds
+Flags take precedence over environment variables, and an empty variable
+counts as unset. The TLS certificate and key go together: give both or
+neither. The data directory holds
 `micros3.db` (SQLite), `blobs/` and `staging/`.
 
 ## Tests

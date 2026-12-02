@@ -163,3 +163,61 @@ TEST(Config, UsageNamesUiPort) {
     EXPECT_NE(usage("micros3").find("--ui-port"), std::string::npos);
     EXPECT_NE(usage("micros3").find("MICROS3_UI_PORT"), std::string::npos);
 }
+
+TEST(Config, TlsOffByDefault) {
+    EXPECT_FALSE(ok(run({})).tls);
+    EXPECT_FALSE(ok(run({}, {{"MICROS3_TLS_CERT_FILE", ""}, {"MICROS3_TLS_KEY_FILE", ""}})).tls);
+}
+
+TEST(Config, TlsFromEnvironment) {
+    Config c = ok(run({}, {{"MICROS3_TLS_CERT_FILE", "/certs/cert.pem"}, {"MICROS3_TLS_KEY_FILE", "/certs/key.pem"}}));
+    ASSERT_TRUE(c.tls);
+    EXPECT_EQ(c.tls->cert_file, "/certs/cert.pem");
+    EXPECT_EQ(c.tls->key_file, "/certs/key.pem");
+}
+
+TEST(Config, TlsFromFlags) {
+    Config c = ok(run({"--tls-cert", "cert.pem", "--tls-key=key.pem"}));
+    ASSERT_TRUE(c.tls);
+    EXPECT_EQ(c.tls->cert_file, "cert.pem");
+    EXPECT_EQ(c.tls->key_file, "key.pem");
+}
+
+TEST(Config, TlsFlagsOverrideEnvironment) {
+    std::map<std::string, std::string> env{{"MICROS3_TLS_CERT_FILE", "/env/cert.pem"},
+                                           {"MICROS3_TLS_KEY_FILE", "/env/key.pem"}};
+    Config c = ok(run({"--tls-cert", "/flag/cert.pem"}, env));
+    ASSERT_TRUE(c.tls);
+    EXPECT_EQ(c.tls->cert_file, "/flag/cert.pem");
+    EXPECT_EQ(c.tls->key_file, "/env/key.pem");
+}
+
+TEST(Config, TlsFlagAndEnvironmentMix) {
+    Config c = ok(run({"--tls-key", "k.pem"}, {{"MICROS3_TLS_CERT_FILE", "c.pem"}}));
+    ASSERT_TRUE(c.tls);
+    EXPECT_EQ(c.tls->cert_file, "c.pem");
+    EXPECT_EQ(c.tls->key_file, "k.pem");
+}
+
+TEST(Config, TlsNeedsBoth) {
+    EXPECT_NE(error(run({"--tls-cert", "cert.pem"})).find("--tls-cert"), std::string::npos);
+    EXPECT_NE(error(run({"--tls-key", "key.pem"})).find("--tls-key"), std::string::npos);
+    EXPECT_NE(error(run({}, {{"MICROS3_TLS_CERT_FILE", "c.pem"}})).find("MICROS3_TLS_CERT_FILE"), std::string::npos);
+    EXPECT_NE(error(run({}, {{"MICROS3_TLS_KEY_FILE", "k.pem"}})).find("MICROS3_TLS_KEY_FILE"), std::string::npos);
+    // An empty variable counts as unset, so it does not complete the pair.
+    EXPECT_NE(error(run({}, {{"MICROS3_TLS_CERT_FILE", "c.pem"}, {"MICROS3_TLS_KEY_FILE", ""}})), "");
+}
+
+TEST(Config, TlsEmptyFlagRejected) {
+    EXPECT_NE(error(run({"--tls-cert=", "--tls-key", "k.pem"})).find("--tls-cert"), std::string::npos);
+    EXPECT_NE(error(run({"--tls-cert", "c.pem", "--tls-key="})).find("--tls-key"), std::string::npos);
+    EXPECT_NE(error(run({"--tls-cert"})), "");
+}
+
+TEST(Config, UsageNamesTls) {
+    std::string text = usage("micros3");
+    for (const char *name : {"--tls-cert", "--tls-key", "MICROS3_TLS_CERT_FILE", "MICROS3_TLS_KEY_FILE"}) {
+        SCOPED_TRACE(name);
+        EXPECT_NE(text.find(name), std::string::npos);
+    }
+}
