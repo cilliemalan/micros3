@@ -22,7 +22,10 @@ using micros3::http::Response;
 using micros3::ui::guard;
 using micros3::ui::host_allowed;
 
-constexpr std::uint16_t kPort = 3924;
+using micros3::ui::Scheme;
+
+constexpr Scheme kHttp = Scheme::http;
+constexpr Scheme kHttps = Scheme::https;
 
 Request make_request(std::string method, std::optional<std::string> host,
                      std::optional<std::string> origin = std::nullopt) {
@@ -44,98 +47,141 @@ void expect_forbidden(const std::optional<Response> &response) {
 }
 
 TEST(UiGuard, LocalhostPasses) {
-    EXPECT_TRUE(host_allowed("localhost", kPort));
-    EXPECT_TRUE(host_allowed("LocalHost", kPort));
-    EXPECT_TRUE(host_allowed("localhost:3924", kPort));
-    EXPECT_FALSE(guard(make_request("GET", "localhost:3924"), kPort));
+    EXPECT_TRUE(host_allowed("localhost"));
+    EXPECT_TRUE(host_allowed("LocalHost"));
+    EXPECT_TRUE(host_allowed("localhost:3924"));
+    EXPECT_FALSE(guard(make_request("GET", "localhost:3924"), kHttp));
 }
 
 TEST(UiGuard, IpLiteralsPass) {
-    EXPECT_TRUE(host_allowed("127.0.0.1", kPort));
-    EXPECT_TRUE(host_allowed("127.0.0.1:3924", kPort));
-    EXPECT_TRUE(host_allowed("192.168.1.20:3924", kPort));
-    EXPECT_TRUE(host_allowed("[::1]", kPort));
-    EXPECT_TRUE(host_allowed("[::1]:3924", kPort));
-    EXPECT_TRUE(host_allowed("[fe80::1:2]:3924", kPort));
-    EXPECT_FALSE(guard(make_request("GET", "10.0.0.5:3924"), kPort));
-    EXPECT_FALSE(guard(make_request("DELETE", "[::1]:3924"), kPort));
+    EXPECT_TRUE(host_allowed("127.0.0.1"));
+    EXPECT_TRUE(host_allowed("127.0.0.1:3924"));
+    EXPECT_TRUE(host_allowed("192.168.1.20:3924"));
+    EXPECT_TRUE(host_allowed("[::1]"));
+    EXPECT_TRUE(host_allowed("[::1]:3924"));
+    EXPECT_TRUE(host_allowed("[fe80::1:2]:3924"));
+    EXPECT_FALSE(guard(make_request("GET", "10.0.0.5:3924"), kHttp));
+    EXPECT_FALSE(guard(make_request("DELETE", "[::1]:3924"), kHttp));
 }
 
 TEST(UiGuard, RebindingNameIsRefused) {
-    EXPECT_FALSE(host_allowed("attacker.example", kPort));
-    EXPECT_FALSE(host_allowed("attacker.example:3924", kPort));
-    EXPECT_FALSE(host_allowed("localhost.attacker.example:3924", kPort));
-    EXPECT_FALSE(host_allowed("localhost.", kPort));
-    EXPECT_FALSE(host_allowed("127.0.0.1.nip.io:3924", kPort));
-    expect_forbidden(guard(make_request("GET", "attacker.example:3924"), kPort));
+    EXPECT_FALSE(host_allowed("attacker.example"));
+    EXPECT_FALSE(host_allowed("attacker.example:3924"));
+    EXPECT_FALSE(host_allowed("localhost.attacker.example:3924"));
+    EXPECT_FALSE(host_allowed("localhost."));
+    EXPECT_FALSE(host_allowed("127.0.0.1.nip.io:3924"));
+    expect_forbidden(guard(make_request("GET", "attacker.example:3924"), kHttp));
 }
 
 TEST(UiGuard, ProxyRewrittenHostIsRefused) {
-    expect_forbidden(guard(make_request("GET", "micros3-ui.internal"), kPort));
+    expect_forbidden(guard(make_request("GET", "micros3-ui.internal"), kHttp));
 }
 
 TEST(UiGuard, MissingHostIsRefused) {
-    EXPECT_FALSE(host_allowed("", kPort));
-    expect_forbidden(guard(make_request("GET", std::nullopt), kPort));
+    EXPECT_FALSE(host_allowed(""));
+    expect_forbidden(guard(make_request("GET", std::nullopt), kHttp));
 }
 
-TEST(UiGuard, WrongPortIsRefused) {
-    EXPECT_FALSE(host_allowed("localhost:3923", kPort));
-    EXPECT_FALSE(host_allowed("127.0.0.1:80", kPort));
-    EXPECT_FALSE(host_allowed("[::1]:3923", kPort));
-    EXPECT_FALSE(host_allowed("localhost:", kPort));
-    EXPECT_FALSE(host_allowed("localhost:03924x", kPort));
-    EXPECT_FALSE(host_allowed("localhost:3924:3924", kPort));
-    EXPECT_FALSE(host_allowed("localhost:1003924", kPort));
-    expect_forbidden(guard(make_request("GET", "localhost:3923"), kPort));
+// TLS7: the port is not checked, so the UI works behind a remapped port.
+TEST(UiGuard, AnyPortPasses) {
+    EXPECT_TRUE(host_allowed("localhost:3923"));
+    EXPECT_TRUE(host_allowed("localhost:8080"));
+    EXPECT_TRUE(host_allowed("127.0.0.1:80"));
+    EXPECT_TRUE(host_allowed("[::1]:65535"));
+    EXPECT_FALSE(guard(make_request("GET", "localhost:8080"), kHttp));
+    EXPECT_FALSE(guard(make_request("POST", "localhost:8080", "http://localhost:8080"), kHttp));
+}
+
+TEST(UiGuard, MalformedPortIsRefused) {
+    EXPECT_FALSE(host_allowed("localhost:"));
+    EXPECT_FALSE(host_allowed("localhost:03924x"));
+    EXPECT_FALSE(host_allowed("localhost:3924:3924"));
+    EXPECT_FALSE(host_allowed("localhost:1003924"));
+    EXPECT_FALSE(host_allowed("localhost:65536"));
+    EXPECT_FALSE(host_allowed("[::1]:"));
+    expect_forbidden(guard(make_request("GET", "localhost:"), kHttp));
+}
+
+TEST(UiGuard, DotLocalhostNamesPass) {
+    EXPECT_TRUE(host_allowed("s3.dev.localhost"));
+    EXPECT_TRUE(host_allowed("s3.dev.localhost:3924"));
+    EXPECT_TRUE(host_allowed("MicroS3.LOCALHOST:443"));
+    EXPECT_TRUE(host_allowed("my-app_1.localhost"));
+    EXPECT_FALSE(guard(make_request("GET", "s3.dev.localhost:3924"), kHttp));
+    EXPECT_FALSE(guard(make_request("PUT", "s3.dev.localhost", "http://s3.dev.localhost"), kHttp));
+}
+
+TEST(UiGuard, LookalikeNamesAreRefused) {
+    EXPECT_FALSE(host_allowed("localhost.evil.com"));
+    EXPECT_FALSE(host_allowed("evillocalhost"));
+    EXPECT_FALSE(host_allowed("evillocalhost:3924"));
+    EXPECT_FALSE(host_allowed(".localhost"));
+    EXPECT_FALSE(host_allowed("a..localhost"));
+    EXPECT_FALSE(host_allowed("a b.localhost"));
+    EXPECT_FALSE(host_allowed("evil.com/.localhost"));
+    EXPECT_FALSE(host_allowed("s3.localhost."));
+    expect_forbidden(guard(make_request("GET", "localhost.evil.com"), kHttp));
+    expect_forbidden(guard(make_request("GET", "evillocalhost"), kHttp));
 }
 
 TEST(UiGuard, MalformedHostIsRefused) {
-    EXPECT_FALSE(host_allowed("[::1", kPort));
-    EXPECT_FALSE(host_allowed("[::1]x", kPort));
-    EXPECT_FALSE(host_allowed("[localhost]", kPort));
-    EXPECT_FALSE(host_allowed("[127.0.0.1]", kPort));
-    EXPECT_FALSE(host_allowed("::1", kPort));
-    EXPECT_FALSE(host_allowed("[fe80::1%25eth0]", kPort));
-    EXPECT_FALSE(host_allowed("256.0.0.1", kPort));
-    EXPECT_FALSE(host_allowed("user@localhost", kPort));
+    EXPECT_FALSE(host_allowed("[::1"));
+    EXPECT_FALSE(host_allowed("[::1]x"));
+    EXPECT_FALSE(host_allowed("[localhost]"));
+    EXPECT_FALSE(host_allowed("[127.0.0.1]"));
+    EXPECT_FALSE(host_allowed("::1"));
+    EXPECT_FALSE(host_allowed("[fe80::1%25eth0]"));
+    EXPECT_FALSE(host_allowed("256.0.0.1"));
+    EXPECT_FALSE(host_allowed("user@localhost"));
 }
 
 TEST(UiGuard, PostWithForeignOriginIsRefused) {
-    expect_forbidden(guard(make_request("POST", "localhost:3924", "http://attacker.example"), kPort));
-    expect_forbidden(guard(make_request("PUT", "localhost:3924", "http://attacker.example"), kPort));
-    expect_forbidden(guard(make_request("DELETE", "localhost:3924", "http://attacker.example"), kPort));
+    expect_forbidden(guard(make_request("POST", "localhost:3924", "http://attacker.example"), kHttp));
+    expect_forbidden(guard(make_request("PUT", "localhost:3924", "http://attacker.example"), kHttp));
+    expect_forbidden(guard(make_request("DELETE", "localhost:3924", "http://attacker.example"), kHttp));
     // Same host, but another scheme or port is another origin.
-    expect_forbidden(guard(make_request("POST", "localhost:3924", "https://localhost:3924"), kPort));
-    expect_forbidden(guard(make_request("POST", "localhost:3924", "http://localhost:3923"), kPort));
-    expect_forbidden(guard(make_request("POST", "localhost:3924", "http://localhost"), kPort));
+    expect_forbidden(guard(make_request("POST", "localhost:3924", "https://localhost:3924"), kHttp));
+    expect_forbidden(guard(make_request("POST", "localhost:3924", "http://localhost:3923"), kHttp));
+    expect_forbidden(guard(make_request("POST", "localhost:3924", "http://localhost.evil.com:3924"), kHttp));
+    expect_forbidden(guard(make_request("POST", "localhost:3924", "http://localhost"), kHttp));
     // Sandboxed frames and some redirects send "null".
-    expect_forbidden(guard(make_request("POST", "localhost:3924", "null"), kPort));
+    expect_forbidden(guard(make_request("POST", "localhost:3924", "null"), kHttp));
 }
 
 TEST(UiGuard, PostWithOwnOriginPasses) {
-    EXPECT_FALSE(guard(make_request("POST", "localhost:3924", "http://localhost:3924"), kPort));
-    EXPECT_FALSE(guard(make_request("PUT", "127.0.0.1:3924", "http://127.0.0.1:3924"), kPort));
-    EXPECT_FALSE(guard(make_request("DELETE", "localhost", "http://localhost"), kPort));
+    EXPECT_FALSE(guard(make_request("POST", "localhost:3924", "http://localhost:3924"), kHttp));
+    EXPECT_FALSE(guard(make_request("PUT", "127.0.0.1:3924", "http://127.0.0.1:3924"), kHttp));
+    EXPECT_FALSE(guard(make_request("DELETE", "localhost", "http://localhost"), kHttp));
+}
+
+// TLS7: Origin is compared against the listener's scheme.
+TEST(UiGuard, HttpsOriginPassesOnlyOnTlsListener) {
+    EXPECT_FALSE(guard(make_request("POST", "localhost:3924", "https://localhost:3924"), kHttps));
+    EXPECT_FALSE(guard(make_request("DELETE", "s3.dev.localhost:8443", "https://s3.dev.localhost:8443"), kHttps));
+    expect_forbidden(guard(make_request("POST", "localhost:3924", "https://localhost:3924"), kHttp));
+    expect_forbidden(guard(make_request("POST", "localhost:3924", "http://localhost:3924"), kHttps));
+    expect_forbidden(guard(make_request("POST", "localhost:3924", "https://attacker.example"), kHttps));
+    EXPECT_FALSE(guard(make_request("POST", "localhost:3924"), kHttps));
+    EXPECT_FALSE(guard(make_request("GET", "localhost:3924", "https://attacker.example"), kHttps));
 }
 
 TEST(UiGuard, PostWithNoOriginPasses) {
-    EXPECT_FALSE(guard(make_request("POST", "localhost:3924"), kPort));
-    EXPECT_FALSE(guard(make_request("PUT", "127.0.0.1"), kPort));
-    EXPECT_FALSE(guard(make_request("DELETE", "[::1]:3924"), kPort));
+    EXPECT_FALSE(guard(make_request("POST", "localhost:3924"), kHttp));
+    EXPECT_FALSE(guard(make_request("PUT", "127.0.0.1"), kHttp));
+    EXPECT_FALSE(guard(make_request("DELETE", "[::1]:3924"), kHttp));
 }
 
 TEST(UiGuard, GetWithForeignOriginPasses) {
-    EXPECT_FALSE(guard(make_request("GET", "localhost:3924", "http://attacker.example"), kPort));
-    EXPECT_FALSE(guard(make_request("HEAD", "localhost:3924", "http://attacker.example"), kPort));
+    EXPECT_FALSE(guard(make_request("GET", "localhost:3924", "http://attacker.example"), kHttp));
+    EXPECT_FALSE(guard(make_request("HEAD", "localhost:3924", "http://attacker.example"), kHttp));
 }
 
 TEST(UiGuard, OtherChangingMethodsAreCheckedToo) {
-    expect_forbidden(guard(make_request("PATCH", "localhost:3924", "http://attacker.example"), kPort));
+    expect_forbidden(guard(make_request("PATCH", "localhost:3924", "http://attacker.example"), kHttp));
 }
 
 TEST(UiGuard, ForeignOriginDoesNotHelpABadHost) {
-    expect_forbidden(guard(make_request("POST", "attacker.example", "http://attacker.example"), kPort));
+    expect_forbidden(guard(make_request("POST", "attacker.example", "http://attacker.example"), kHttp));
 }
 
 // The service runs the guards before routing, so even an unknown path is
@@ -143,7 +189,7 @@ TEST(UiGuard, ForeignOriginDoesNotHelpABadHost) {
 TEST(UiService, GuardsRunBeforeRouting) {
     micros3::test::TempDir dir;
     micros3::Store store(dir.path());
-    micros3::UiService service(store, kPort);
+    micros3::UiService service(store);
 
     auto refused = service.begin(make_request("GET", "attacker.example:3924"));
     EXPECT_EQ(refused->on_end().status, 403);
@@ -154,9 +200,6 @@ TEST(UiService, GuardsRunBeforeRouting) {
 
     auto passed = service.begin(make_request("GET", "localhost:3924"));
     EXPECT_EQ(passed->on_end().status, 200);
-
-    service.set_port(4000);
-    EXPECT_EQ(service.begin(make_request("GET", "localhost:3924"))->on_end().status, 403);
     EXPECT_EQ(service.begin(make_request("GET", "localhost:4000"))->on_end().status, 200);
 }
 
@@ -202,7 +245,7 @@ protected:
 
     micros3::test::TempDir dir;
     micros3::Store store{dir.path()};
-    micros3::UiService service{store, kPort, micros3::ui::Assets{kTestAssets, std::size(kTestAssets)}};
+    micros3::UiService service{store, kHttp, micros3::ui::Assets{kTestAssets, std::size(kTestAssets)}};
 };
 
 TEST_F(UiStatic, RootServesIndexHtml) {

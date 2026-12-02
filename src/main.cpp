@@ -50,7 +50,7 @@ int main(int argc, char **argv) {
     }
 
     micros3::S3Service s3_service(*store, {cfg.access_key_id, cfg.secret_access_key});
-    micros3::UiService ui_service(*store, cfg.ui_port);
+    micros3::UiService ui_service(*store, cfg.tls ? micros3::ui::Scheme::https : micros3::ui::Scheme::http);
     micros3::Server server({&s3_service, &ui_service});
     const std::string scheme = cfg.tls ? "https" : "http";
     const auto on_listen = [&cfg, &scheme](const std::vector<int> &bound) {

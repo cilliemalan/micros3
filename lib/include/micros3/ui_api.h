@@ -43,7 +43,6 @@
 #include "micros3/http.h"
 #include "micros3/ui_assets.h"
 
-#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -62,18 +61,23 @@ http::Response json_response(int status, const std::string &body);
 // A JSON error response: {"error": {"code": code, "message": message}}.
 http::Response json_error(int status, const std::string &code, const std::string &message);
 
-// True when `host`, a Host header value, names localhost (any case), an IPv4
-// address or a bracketed IPv6 address, with no port or with `port`.
-bool host_allowed(std::string_view host, std::uint16_t port);
+// The scheme a UI listener serves: plain HTTP, or HTTPS with a certificate.
+enum class Scheme { http, https };
+
+// True when `host`, a Host header value, names localhost or a name ending in
+// .localhost (any case), an IPv4 address or a bracketed IPv6 address, with no
+// port or any port (TLS7).
+bool host_allowed(std::string_view host);
 
 // The request guards (UI6, docs/UI.md "Request guards"). Returns the 403
 // AccessForbidden response for a refused request, or nullopt when it passes:
 // - the Host header must be present and pass host_allowed;
 // - a request that is not GET or HEAD must carry no Origin, or exactly
-//   "http://" followed by the Host header value.
+//   the listener's scheme ("http://" or "https://") followed by the Host
+//   header value.
 // They stop DNS rebinding and requests from other web pages. They are not
 // authentication.
-std::optional<http::Response> guard(const http::Request &request, std::uint16_t port);
+std::optional<http::Response> guard(const http::Request &request, Scheme scheme);
 
 // Adds the headers every response from the UI service carries (docs/UI.md,
 // "Security of the frontend"): the Content-Security-Policy,
@@ -90,14 +94,12 @@ http::Response serve_static(const Assets &assets, const http::Request &request);
 
 class UiService : public http::Service {
 public:
-    // `port` is the UI port, which the Host header must name if it has a port.
-    // `assets` are the files served outside /api/ (tests pass their own).
-    UiService(Store &store, std::uint16_t port, ui::Assets assets = ui::embedded_assets())
-        : store_(store), port_(port), assets_(assets) {}
+    // `scheme` is what the UI listener serves, which a changing request's
+    // Origin must match. `assets` are the files served outside /api/ (tests
+    // pass their own).
+    UiService(Store &store, ui::Scheme scheme = ui::Scheme::http, ui::Assets assets = ui::embedded_assets())
+        : store_(store), scheme_(scheme), assets_(assets) {}
     std::unique_ptr<http::Exchange> begin(const http::Request &request) override;
-
-    // Sets the UI port, for a listener bound to port 0 (tests).
-    void set_port(std::uint16_t port) { port_ = port; }
 
 private:
     // The exchange for a request that passed the guards, before the security
@@ -105,7 +107,7 @@ private:
     std::unique_ptr<http::Exchange> route(const http::Request &request);
 
     Store &store_;
-    std::atomic<std::uint16_t> port_;
+    ui::Scheme scheme_;
     ui::Assets assets_;
 };
 

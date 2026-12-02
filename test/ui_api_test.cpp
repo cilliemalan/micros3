@@ -30,13 +30,12 @@ using micros3::http::Request;
 using micros3::http::Response;
 using nlohmann::json;
 
-constexpr std::uint16_t kPort = 3924;
 
 class UiApi : public ::testing::Test {
 protected:
     micros3::test::TempDir dir;
     micros3::Store store{dir.path()};
-    micros3::UiService service{store, kPort};
+    micros3::UiService service{store};
 
     std::unique_ptr<micros3::http::Exchange> begin(std::string method, std::string path,
                                                    micros3::http::Headers headers = {}) {

@@ -56,15 +56,40 @@ bool iequals(std::string_view a, std::string_view b) {
     return true;
 }
 
-// True when `text` is one or more decimal digits naming `port`.
-bool port_matches(std::string_view text, std::uint16_t port) {
+// True when `text` is one to five decimal digits naming a port number.
+bool valid_port(std::string_view text) {
     if (text.empty() || text.size() > 5) return false;
     unsigned value = 0;
     for (char c : text) {
         if (c < '0' || c > '9') return false;
         value = value * 10 + static_cast<unsigned>(c - '0');
     }
-    return value == port;
+    return value <= 65535;
+}
+
+// True when `name` is `localhost` or ends in `.localhost` (any case), with
+// each label before it made of letters, digits, `-` and `_`.
+bool is_localhost_name(std::string_view name) {
+    constexpr std::string_view kLocalhost = "localhost";
+    if (name.size() < kLocalhost.size() || !iequals(name.substr(name.size() - kLocalhost.size()), kLocalhost)) {
+        return false;
+    }
+    if (name.size() == kLocalhost.size()) return true;
+    std::string_view labels = name.substr(0, name.size() - kLocalhost.size());
+    if (labels.back() != '.') return false;
+    labels.remove_suffix(1);
+    std::size_t label = 0;
+    for (char c : labels) {
+        if (c == '.') {
+            if (label == 0) return false;
+            label = 0;
+        } else if (std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_') {
+            ++label;
+        } else {
+            return false;
+        }
+    }
+    return label != 0;
 }
 
 bool is_address(int family, std::string_view text) {
@@ -78,7 +103,7 @@ http::Response forbidden(const std::string &message) { return json_error(403, "A
 
 } // namespace
 
-bool host_allowed(std::string_view host, std::uint16_t port) {
+bool host_allowed(std::string_view host) {
     std::string_view name = host;
     std::string_view port_text;
     bool has_port = false;
@@ -100,20 +125,21 @@ bool host_allowed(std::string_view host, std::uint16_t port) {
             port_text = host.substr(colon + 1);
             has_port = true;
         }
-        if (!iequals(name, "localhost") && !is_address(AF_INET, name)) return false;
+        if (!is_localhost_name(name) && !is_address(AF_INET, name)) return false;
     }
-    return !has_port || port_matches(port_text, port);
+    return !has_port || valid_port(port_text);
 }
 
-std::optional<http::Response> guard(const http::Request &request, std::uint16_t port) {
+std::optional<http::Response> guard(const http::Request &request, Scheme scheme) {
     const auto host = request.header("host");
     if (!host) return forbidden("The request has no Host header.");
-    if (!host_allowed(*host, port)) {
-        return forbidden("The Host header must name localhost or an IP address, with the UI port.");
+    if (!host_allowed(*host)) {
+        return forbidden("The Host header must name localhost, a name ending in .localhost, or an IP address.");
     }
     if (request.method != "GET" && request.method != "HEAD") {
         if (const auto origin = request.header("origin")) {
-            if (*origin != "http://" + std::string(*host)) {
+            const char *prefix = scheme == Scheme::https ? "https://" : "http://";
+            if (*origin != prefix + std::string(*host)) {
                 return forbidden("Requests from another origin may not change anything.");
             }
         }
@@ -774,7 +800,7 @@ std::unique_ptr<http::Exchange> UiService::begin(const http::Request &request) {
 }
 
 std::unique_ptr<http::Exchange> UiService::route(const http::Request &request) {
-    if (auto refused = ui::guard(request, port_)) return fixed(std::move(*refused));
+    if (auto refused = ui::guard(request, scheme_)) return fixed(std::move(*refused));
 
     constexpr std::string_view kApi = "/api/";
     const std::string_view path = request.path;

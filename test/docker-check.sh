@@ -43,12 +43,10 @@ case "$status" in
     *) echo "PASS: signed ListBuckets answered $status" ;;
 esac
 
-# The UI port. Its Host guard (docs/UI.md, UI6) accepts only the UI port the
-# server listens on, so the requests name localhost:3924 and curl connects to
-# the port Docker picked.
+# The UI port, on the host port Docker picked. Its Host guard (docs/UI.md,
+# UI6 as amended by TLS7) accepts any port, so the remapped port works.
 ui() { # ui <path>: prints the status, with the body in $ui_body
-    curl -s -o "$ui_body" -w '%{http_code}' \
-        --connect-to "localhost:3924:127.0.0.1:$ui_port" "http://localhost:3924$1" || echo 000
+    curl -s -o "$ui_body" -w '%{http_code}' "http://localhost:$ui_port$1" || echo 000
 }
 ui_body=$(mktemp)
 trap 'docker rm -f "$name" >/dev/null 2>&1 || true; rm -f "$ui_body"' EXIT

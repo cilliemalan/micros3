@@ -116,7 +116,9 @@ status=$(get /api/health -H "Host: rebind.example:$ui")
 expect_status 403 "$status" "a foreign Host"
 grep -q AccessForbidden "$body" && pass "a foreign Host gets AccessForbidden" || bad "a foreign Host body: $(cat "$body")"
 expect_status 403 "$(get / -H "Host: rebind.example")" "a foreign Host without a port"
-expect_status 403 "$(get / -H "Host: localhost:1")" "the wrong port in Host"
+expect_status 403 "$(get / -H "Host: localhost.evil.example:$ui")" "a lookalike localhost name"
+expect_status 200 "$(get / -H "Host: localhost:8080")" "Host localhost with another port (TLS7)"
+expect_status 200 "$(get / -H "Host: s3.dev.localhost:$ui")" "Host s3.dev.localhost"
 expect_status 200 "$(get / -H "Host: localhost:$ui")" "Host localhost with the UI port"
 
 status=$(get /api/buckets -X POST -H 'Content-Type: application/json' \
