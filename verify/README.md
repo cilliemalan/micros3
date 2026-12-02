@@ -51,7 +51,10 @@ returned by PutObject, GetObject, HeadObject and the CopyObject result), and
 verify that PutObject rejects a mismatched `Content-MD5` (`BadDigest`), a
 malformed one (`InvalidDigest`), and mismatched CRC32 or SHA-256 checksums
 (`BadDigest`) without creating or replacing the object. They also check the
-checksum echoed by PutObject. Multipart, SSE-KMS and SSE-C ETags are not
+checksum echoed by PutObject. A further check uploads stream bodies, which the
+SDK sends as `aws-chunked` with its default trailing CRC32 checksum (or SHA-256
+when asked), and requires the decoded content, its MD5 ETag, the echoed
+checksum, and a stored `Content-Encoding` without `aws-chunked`. Multipart, SSE-KMS and SSE-C ETags are not
 assumed to be MD5 digests and are not checked.
 DeleteObject checks binary and empty objects, exact-key
 isolation, missing and repeated deletions, recreation, and missing buckets.

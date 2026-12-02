@@ -1,5 +1,6 @@
 #include "micros3/objects.h"
 
+#include "micros3/aws_chunked.h"
 #include "micros3/clock.h"
 
 #include <nlohmann/json.hpp>
@@ -71,7 +72,13 @@ http::Headers metadata_from(const http::Request &request) {
             continue;
         }
         for (std::string_view stored : kStoredHeaders) {
-            if (equals_lower(name, stored)) out.emplace_back(std::string(stored), value);
+            if (!equals_lower(name, stored)) continue;
+            if (stored == "Content-Encoding") {
+                // aws-chunked describes the request body, not the object.
+                if (auto encoding = aws_chunked::stored_content_encoding(value)) out.emplace_back(stored, *encoding);
+            } else {
+                out.emplace_back(std::string(stored), value);
+            }
         }
     }
     return out;

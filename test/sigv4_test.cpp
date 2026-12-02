@@ -270,7 +270,8 @@ TEST(SigV4Authenticate, RejectsOtherProblems) {
     set_header(request, "x-amz-date", "20261121T101500Z");
     EXPECT_EQ(error_code(sigv4::authenticate(request, kTest)), "AuthorizationHeaderMalformed");
 
-    request = signed_request(kTest, "STREAMING-AWS4-HMAC-SHA256-PAYLOAD");
+    // SigV4a streaming is not implemented.
+    request = signed_request(kTest, "STREAMING-AWS4-ECDSA-P256-SHA256-PAYLOAD");
     EXPECT_EQ(error_status(sigv4::authenticate(request, kTest)), 501);
 
     request = signed_request(kTest, "not-a-hash");

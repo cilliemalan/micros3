@@ -3,6 +3,7 @@
 #include "micros3/sigv4.h"
 #include "micros3/store.h"
 
+#include "aws_chunked_encode.h"
 #include "temp_dir.h"
 
 #include <gtest/gtest.h>
@@ -1601,4 +1602,238 @@ TEST(MultipartApi, ListUploadsWithDelimiterAndMarkers) {
     EXPECT_EQ(element(body, "Key"), "alpha/sub/a");
     EXPECT_TRUE(status_is(s.send("GET", "/objects?uploads&encoding-type=xml"), "400"));
     EXPECT_TRUE(status_is(s.send("GET", "/objects?uploads&max-uploads=-1"), "400"));
+}
+
+// aws-chunked uploads and the other checksum algorithms, end to end.
+
+namespace {
+
+// A signed PUT of `content` as an aws-chunked body in chunks of `chunk`
+// bytes, with x-amz-content-sha256 `mode`. Each trailer is declared in
+// x-amz-trailer. `extra` headers are signed; `change_decoded_length` adds to
+// the declared decoded length.
+std::string streaming_request(const std::string &target, const std::string &content, std::string_view mode,
+                              std::size_t chunk, const micros3::http::Headers &trailers = {},
+                              const micros3::http::Headers &extra = {}, long change_decoded_length = 0) {
+    namespace sigv4 = micros3::sigv4;
+    micros3::http::Request request;
+    request.method = "PUT";
+    const std::size_t question = target.find('?');
+    request.path = target.substr(0, question);
+    request.query = question == std::string::npos ? "" : target.substr(question + 1);
+    request.headers = {{"host", "localhost"},
+                       {"x-amz-date", "20261120T101500Z"},
+                       {"x-amz-content-sha256", std::string(mode)},
+                       {"x-amz-decoded-content-length",
+                        std::to_string(static_cast<long>(content.size()) + change_decoded_length)}};
+    std::vector<std::string> signed_headers = {"host", "x-amz-content-sha256", "x-amz-date",
+                                               "x-amz-decoded-content-length"};
+    bool has_encoding = false;
+    for (const auto &[name, value] : extra) {
+        request.headers.emplace_back(name, value);
+        signed_headers.push_back(name);
+        has_encoding = has_encoding || name == "content-encoding";
+    }
+    if (!has_encoding) {
+        request.headers.emplace_back("content-encoding", "aws-chunked");
+        signed_headers.push_back("content-encoding");
+    }
+    std::string declared;
+    for (const auto &[name, value] : trailers) declared += (declared.empty() ? "" : ",") + name;
+    if (!declared.empty()) {
+        request.headers.emplace_back("x-amz-trailer", declared);
+        signed_headers.push_back("x-amz-trailer");
+    }
+    const std::string authorization =
+        sigv4::authorization_header(request, kCredentials, "us-east-1", signed_headers);
+    request.headers.emplace_back("authorization", authorization);
+
+    sigv4::Streaming streaming;
+    streaming.signed_chunks = mode != sigv4::kStreamingUnsignedTrailer;
+    streaming.trailer = mode != sigv4::kStreamingSigned;
+    streaming.key = sigv4::signing_key(kCredentials.secret_access_key, "20261120", "us-east-1", "s3");
+    streaming.amz_date = "20261120T101500Z";
+    streaming.scope = "20261120/us-east-1/s3/aws4_request";
+    streaming.seed_signature = authorization.substr(authorization.rfind('=') + 1);
+    const std::string body = micros3::test::aws_chunked(content, streaming, chunk, trailers);
+
+    std::string text = "PUT " + target + " HTTP/1.1\r\n";
+    for (const auto &[name, value] : request.headers) text += name + ": " + value + "\r\n";
+    text += "Connection: close\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n";
+    return text + body;
+}
+
+std::string checksum_base64(micros3::digest::ChecksumAlgorithm algorithm, const std::string &content) {
+    return micros3::digest::base64_encode(micros3::digest::checksum(algorithm, content));
+}
+
+std::string content_of(std::size_t size) {
+    std::string out;
+    for (std::size_t i = 0; i < size; ++i) out += static_cast<char>((i * 31) % 251);
+    return out;
+}
+
+} // namespace
+
+TEST(AwsChunkedApi, SignedChunks) {
+    namespace sigv4 = micros3::sigv4;
+    ObjectServer s;
+    const std::string content = content_of(70000);
+    std::string response = ::exchange(s.server.port(), streaming_request("/objects/signed", content,
+                                                                         sigv4::kStreamingSigned, 8192));
+    ASSERT_TRUE(status_is(response, "200")) << response;
+    EXPECT_EQ(header_value(response, "ETag"), quoted_md5(content));
+    response = s.send("GET", "/objects/signed");
+    EXPECT_EQ(body_of(response), content);
+    // aws-chunked is not stored as the object's Content-Encoding.
+    EXPECT_EQ(header_value(response, "Content-Encoding"), "<missing>");
+
+    // Other codings are kept, and an empty body works.
+    response = ::exchange(s.server.port(), streaming_request("/objects/gzip", "", sigv4::kStreamingSigned, 8192, {},
+                                                             {{"content-encoding", "aws-chunked,gzip"}}));
+    ASSERT_TRUE(status_is(response, "200")) << response;
+    response = s.send("GET", "/objects/gzip");
+    EXPECT_EQ(body_of(response), "");
+    EXPECT_EQ(header_value(response, "Content-Encoding"), "gzip");
+}
+
+TEST(AwsChunkedApi, TrailingChecksums) {
+    namespace sigv4 = micros3::sigv4;
+    using micros3::digest::ChecksumAlgorithm;
+    ObjectServer s;
+    const std::string content = content_of(20000);
+    const int port = s.server.port();
+    for (std::string_view mode : {sigv4::kStreamingSignedTrailer, sigv4::kStreamingUnsignedTrailer}) {
+        for (ChecksumAlgorithm algorithm : micros3::digest::kChecksumAlgorithms) {
+            const std::string header(micros3::digest::checksum_header(algorithm));
+            const std::string value = checksum_base64(algorithm, content);
+            std::string request = streaming_request("/objects/trailer", content, mode, 6000, {{header, value}});
+            // Unsigned trailers usually come from SDKs that also use chunked
+            // transfer encoding.
+            if (mode == sigv4::kStreamingUnsignedTrailer) request = chunked(request, 4096);
+            std::string response = ::exchange(port, request);
+            ASSERT_TRUE(status_is(response, "200")) << mode << " " << header << "\n" << response;
+            EXPECT_EQ(header_value(response, header), value);
+            EXPECT_EQ(header_value(response, "ETag"), quoted_md5(content));
+            EXPECT_EQ(body_of(s.send("GET", "/objects/trailer")), content);
+            ASSERT_TRUE(status_is(s.send("DELETE", "/objects/trailer"), "204"));
+        }
+    }
+    // A trailer is optional with -TRAILER.
+    EXPECT_TRUE(status_is(::exchange(port, streaming_request("/objects/none", content,
+                                                             sigv4::kStreamingUnsignedTrailer, 6000)),
+                          "200"));
+}
+
+TEST(AwsChunkedApi, RejectedUploadsStoreNothing) {
+    namespace sigv4 = micros3::sigv4;
+    ObjectServer s;
+    ASSERT_TRUE(status_is(s.send("PUT", "/objects/k", "original"), "200"));
+    const std::string content = content_of(10000);
+    const std::string other_crc = checksum_base64(micros3::digest::ChecksumAlgorithm::Crc32, "other");
+    const int port = s.server.port();
+
+    std::string tampered = streaming_request("/objects/k", content, sigv4::kStreamingSigned, 4000);
+    tampered[tampered.size() - 2000] ^= 1;
+    std::string response = ::exchange(port, tampered);
+    EXPECT_TRUE(status_is(response, "403")) << response;
+    EXPECT_TRUE(has(body_of(response), "<Code>SignatureDoesNotMatch</Code>")) << response;
+
+    response = ::exchange(port, streaming_request("/objects/k", content, sigv4::kStreamingUnsignedTrailer, 4000,
+                                                  {{"x-amz-checksum-crc32", other_crc}}));
+    EXPECT_TRUE(status_is(response, "400")) << response;
+    EXPECT_TRUE(has(body_of(response), "<Code>BadDigest</Code>")) << response;
+
+    response = ::exchange(port, streaming_request("/objects/k", content, sigv4::kStreamingSignedTrailer, 4000,
+                                                  {{"x-amz-checksum-crc32", "AAAA"}}));
+    EXPECT_TRUE(status_is(response, "400")) << response;
+    EXPECT_TRUE(has(body_of(response), "<Code>InvalidRequest</Code>")) << response;
+
+    for (long change : {-1L, 1L}) {
+        response = ::exchange(port, streaming_request("/objects/k", content, sigv4::kStreamingSigned, 4000, {}, {},
+                                                      change));
+        EXPECT_TRUE(status_is(response, "400")) << response;
+        EXPECT_TRUE(has(body_of(response), "<Code>IncompleteBody</Code>")) << response;
+    }
+
+    // A truncated body.
+    std::string truncated = streaming_request("/objects/k", content, sigv4::kStreamingSigned, 4000);
+    const std::size_t cut = truncated.rfind("0;chunk-signature=");
+    const std::size_t length_at = truncated.find("Content-Length: ") + 16;
+    const std::size_t head_end = truncated.find("\r\n\r\n") + 4;
+    truncated = truncated.substr(0, cut);
+    truncated.replace(length_at, truncated.find("\r\n", length_at) - length_at, std::to_string(cut - head_end));
+    response = ::exchange(port, truncated);
+    EXPECT_TRUE(status_is(response, "400")) << response;
+    EXPECT_TRUE(has(body_of(response), "<Code>IncompleteBody</Code>")) << response;
+
+    // Header problems are answered before the body.
+    response = ::exchange(port, streaming_request("/objects/k", content, sigv4::kStreamingUnsignedTrailer, 4000,
+                                                  {{"x-amz-checksum-md5", "AAAA"}}));
+    EXPECT_TRUE(status_is(response, "400")) << response;
+    EXPECT_TRUE(has(body_of(response), "<Code>InvalidRequest</Code>")) << response;
+    response = ::exchange(port, streaming_request("/objects/k", content, sigv4::kStreamingSigned, 4000, {},
+                                                  {{"x-amz-trailer", "x-amz-checksum-crc32"}}));
+    EXPECT_TRUE(status_is(response, "400")) << response;
+
+    EXPECT_EQ(body_of(s.send("GET", "/objects/k")), "original");
+    EXPECT_TRUE(std::filesystem::is_empty(s.s3.store.staging_dir()));
+    EXPECT_EQ(std::distance(std::filesystem::directory_iterator(s.s3.store.blobs_dir()), {}), 1);
+}
+
+TEST(AwsChunkedApi, DecodedLengthCountsTowardsTheLimit) {
+    namespace sigv4 = micros3::sigv4;
+    ObjectServer s;
+    s.s3.store.set_max_body_bytes(100);
+    // The encoded body is longer than the limit, the decoded one is not.
+    std::string response =
+        ::exchange(s.server.port(), streaming_request("/objects/k", content_of(100), sigv4::kStreamingSigned, 10));
+    EXPECT_TRUE(status_is(response, "200")) << response;
+    response = ::exchange(s.server.port(),
+                          streaming_request("/objects/k", content_of(101), sigv4::kStreamingSigned, 10));
+    EXPECT_TRUE(status_is(response, "400")) << response;
+    EXPECT_TRUE(has(body_of(response), "<Code>EntityTooLarge</Code>")) << response;
+}
+
+TEST(AwsChunkedApi, UploadPart) {
+    namespace sigv4 = micros3::sigv4;
+    ObjectServer s;
+    const std::string id = create_upload(s, "/objects/multi");
+    const std::string first = content_of(5 * 1024 * 1024);
+    const std::string second = "the last part";
+    const std::string target = "/objects/multi?partNumber=";
+    std::string response = ::exchange(
+        s.server.port(), chunked(streaming_request(target + "1&uploadId=" + id, first, sigv4::kStreamingUnsignedTrailer,
+                                                   65536, {{"x-amz-checksum-crc32",
+                                                            checksum_base64(micros3::digest::ChecksumAlgorithm::Crc32,
+                                                                            first)}}),
+                                 100000));
+    ASSERT_TRUE(status_is(response, "200")) << response;
+    EXPECT_EQ(header_value(response, "ETag"), quoted_md5(first));
+    response = ::exchange(s.server.port(),
+                          streaming_request(target + "2&uploadId=" + id, second, sigv4::kStreamingSigned, 4));
+    ASSERT_TRUE(status_is(response, "200")) << response;
+    EXPECT_EQ(header_value(response, "ETag"), quoted_md5(second));
+    response = s.send("POST", "/objects/multi?uploadId=" + id,
+                      complete_body({{1, quoted_md5(first)}, {2, quoted_md5(second)}}));
+    ASSERT_TRUE(status_is(response, "200")) << response;
+    EXPECT_EQ(body_of(s.send("GET", "/objects/multi")), first + second);
+}
+
+TEST(ObjectApi, OtherChecksumAlgorithms) {
+    using micros3::digest::ChecksumAlgorithm;
+    ObjectServer s;
+    const std::string body = "checksum content";
+    for (ChecksumAlgorithm algorithm : {ChecksumAlgorithm::Crc32c, ChecksumAlgorithm::Crc64Nvme, ChecksumAlgorithm::Sha1}) {
+        const std::string header(micros3::digest::checksum_header(algorithm));
+        std::string response = s.send("PUT", "/objects/k", body, {{header, checksum_base64(algorithm, body)}});
+        ASSERT_TRUE(status_is(response, "200")) << response;
+        EXPECT_EQ(header_value(response, header), checksum_base64(algorithm, body));
+        response = s.send("PUT", "/objects/k", "changed", {{header, checksum_base64(algorithm, body)}});
+        EXPECT_TRUE(status_is(response, "400")) << response;
+        EXPECT_TRUE(has(body_of(response), "<Code>BadDigest</Code>")) << response;
+        EXPECT_TRUE(has(body_of(response), std::string(micros3::digest::checksum_name(algorithm)) + " you specified"))
+            << response;
+    }
+    EXPECT_EQ(body_of(s.send("GET", "/objects/k")), body);
 }

@@ -314,9 +314,14 @@ std::variant<PayloadCheck, S3Error> authenticate(const http::Request &request, c
         return S3Error{400, "InvalidRequest", "Missing required header for this request: x-amz-content-sha256"};
     }
     PayloadCheck check;
-    if (*payload_hash != kUnsignedPayload) {
+    if (*payload_hash == kStreamingSigned || *payload_hash == kStreamingSignedTrailer ||
+        *payload_hash == kStreamingUnsignedTrailer) {
+        check.streaming.emplace();
+        check.streaming->signed_chunks = *payload_hash != kStreamingUnsignedTrailer;
+        check.streaming->trailer = *payload_hash != kStreamingSigned;
+    } else if (*payload_hash != kUnsignedPayload) {
         if (payload_hash->substr(0, 10) == "STREAMING-") {
-            return not_implemented("Streaming (aws-chunked) payload signing is not implemented.");
+            return not_implemented("The streaming payload " + std::string(*payload_hash) + " is not implemented.");
         }
         check.expected = parse_sha256_hex(*payload_hash);
         if (!check.expected) {
@@ -328,11 +333,45 @@ std::variant<PayloadCheck, S3Error> authenticate(const http::Request &request, c
     const auto canonical = canonical_request(request, auth->signed_headers, *payload_hash);
     if (!canonical) return does_not_match();
     const std::string scope = auth->date + "/" + auth->region + "/" + auth->service + "/aws4_request";
-    const std::string expected =
-        signature(signing_key(credentials.secret_access_key, auth->date, auth->region, auth->service),
-                  string_to_sign(*amz_date, scope, *canonical));
+    const digest::Sha256Digest key =
+        signing_key(credentials.secret_access_key, auth->date, auth->region, auth->service);
+    const std::string expected = signature(key, string_to_sign(*amz_date, scope, *canonical));
     if (!constant_time_equal(expected, auth->signature)) return does_not_match();
+    if (check.streaming && check.streaming->signed_chunks) {
+        check.streaming->key = key;
+        check.streaming->amz_date = *amz_date;
+        check.streaming->scope = scope;
+        check.streaming->seed_signature = auth->signature;
+    }
     return check;
+}
+
+std::string chunk_signature(const Streaming &streaming, std::string_view previous,
+                            const digest::Sha256Digest &chunk_hash) {
+    static const std::string empty_hash = digest::hex(digest::sha256(""));
+    std::string text = "AWS4-HMAC-SHA256-PAYLOAD\n";
+    text += streaming.amz_date;
+    text += "\n";
+    text += streaming.scope;
+    text += "\n";
+    text += previous;
+    text += "\n";
+    text += empty_hash;
+    text += "\n";
+    text += digest::hex(chunk_hash);
+    return signature(streaming.key, text);
+}
+
+std::string trailer_signature(const Streaming &streaming, std::string_view previous, std::string_view trailers) {
+    std::string text = "AWS4-HMAC-SHA256-TRAILER\n";
+    text += streaming.amz_date;
+    text += "\n";
+    text += streaming.scope;
+    text += "\n";
+    text += previous;
+    text += "\n";
+    text += digest::hex(digest::sha256(trailers));
+    return signature(streaming.key, text);
 }
 
 S3Error content_sha256_mismatch() {

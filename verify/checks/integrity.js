@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { Readable } from 'node:stream';
 import { CopyObjectCommand, DeleteObjectCommand, GetObjectCommand, HeadObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3';
 import { assertMissing, assertStatus, cleanupDelete, message, status, withBucket, withCleanup } from './resources.js';
 
@@ -183,8 +184,64 @@ async function verifyChecksums(client) {
   });
 }
 
+// A stream of `body` in pieces, so the SDK cannot hash it up front.
+function streamOf(body, pieces = 3) {
+  const size = Math.ceil(body.length / pieces) || 1;
+  const parts = [];
+  for (let at = 0; at < body.length; at += size) parts.push(body.subarray(at, at + size));
+  return Readable.from(parts);
+}
+
+// Sends `command`, recording the headers of the request as sent.
+async function sendRecorded(client, command) {
+  let headers;
+  command.middlewareStack.add(next => async args => {
+    headers = Object.fromEntries(Object.entries(args.request.headers).map(([name, value]) => [name.toLowerCase(), value]));
+    return next(args);
+  }, { step: 'deserialize', name: 'recordRequestHeaders' });
+  const response = await client.send(command);
+  return { response, headers };
+}
+
+// With a stream body and its default checksum behaviour, the SDK sends an
+// aws-chunked body with the checksum in a trailer. See
+// https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-streaming-trailers.html
+async function verifyStreamingUploads(client) {
+  await withBucket(client, async ({ Bucket }) => {
+    const keys = ['default', 'empty', 'sha256', 'gzip'];
+    const [defaultKey, empty, sha256, gzip] = keys;
+    await withCleanup(async () => {
+      const { stored } = objectHelpers(client, Bucket);
+      const body = Buffer.from(Array.from({ length: 100000 }, (_, i) => (i * 31) % 251));
+      const put = async (Key, Body, fields, label) => {
+        const { response, headers } = await sendRecorded(client, new PutObjectCommand({ Bucket, Key, Body: streamOf(Body), ContentLength: Body.length, ...fields }));
+        assertStatus(response, 200, label);
+        assert.match(headers['content-encoding'] ?? '', /aws-chunked/, `${label} should be sent as aws-chunked`);
+        assert.match(headers['x-amz-content-sha256'] ?? '', /^STREAMING-/, `${label} x-amz-content-sha256`);
+        assert.equal(response.ETag, etagOf(Body), `${label} ETag must be the quoted MD5 of the decoded content`);
+        return response;
+      };
+
+      const crc = await put(defaultKey, body, {}, 'PutObject stream');
+      assert.equal(crc.ChecksumCRC32, crc32Base64(body), 'PutObject stream ChecksumCRC32');
+      const head = await stored(defaultKey, body, 'stream');
+      assert.equal(head.ContentEncoding, undefined, 'HeadObject stream ContentEncoding must not include aws-chunked');
+      const none = await put(empty, Buffer.alloc(0), {}, 'PutObject empty stream');
+      assert.equal(none.ChecksumCRC32, crc32Base64(Buffer.alloc(0)), 'PutObject empty stream ChecksumCRC32');
+      await stored(empty, Buffer.alloc(0), 'empty stream');
+      const sha = await put(sha256, body, { ChecksumAlgorithm: 'SHA256' }, 'PutObject stream SHA256');
+      assert.equal(sha.ChecksumSHA256, sha256Base64(body), 'PutObject stream ChecksumSHA256');
+      await stored(sha256, body, 'stream SHA256');
+      await put(gzip, body, { ContentEncoding: 'gzip' }, 'PutObject stream with ContentEncoding');
+      const gzipHead = await stored(gzip, body, 'stream with ContentEncoding');
+      assert.equal(gzipHead.ContentEncoding, 'gzip', 'HeadObject ContentEncoding must keep codings other than aws-chunked');
+    }, () => cleanObjects(client, Bucket, keys), `objects in bucket ${Bucket}`);
+  });
+}
+
 export default [
   { name: 'Object ETags are MD5 digests', run: ({ client }) => verifyEtags(client) },
   { name: 'PutObject validates Content-MD5', run: ({ client }) => verifyContentMd5(client) },
   { name: 'PutObject validates checksums', run: ({ client }) => verifyChecksums(client) },
+  { name: 'PutObject accepts aws-chunked streams', run: ({ client }) => verifyStreamingUploads(client) },
 ];

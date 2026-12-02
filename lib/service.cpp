@@ -1,5 +1,6 @@
 #include "micros3/service.h"
 
+#include "micros3/aws_chunked.h"
 #include "micros3/handlers.h"
 
 #include <string>
@@ -71,11 +72,11 @@ std::unique_ptr<http::Exchange> S3Service::dispatch(const http::Request &request
     if (route.op == router::Operation::InvalidUri) return fixed(*router::route_error(route));
 
     // CORS preflight is answered without a signature.
-    std::optional<digest::Sha256Digest> expected_payload;
+    sigv4::PayloadCheck payload;
     if (route.op != router::Operation::Preflight) {
         auto auth = sigv4::authenticate(request, credentials_);
         if (auto *error = std::get_if<S3Error>(&auth)) return fixed(*error);
-        expected_payload = std::get<sigv4::PayloadCheck>(auth).expected;
+        payload = std::get<sigv4::PayloadCheck>(std::move(auth));
     }
     if (auto error = router::route_error(route)) return fixed(*error);
 
@@ -84,8 +85,14 @@ std::unique_ptr<http::Exchange> S3Service::dispatch(const http::Request &request
         const std::string message = std::string(router::name(route.op)) + " is not implemented yet.";
         exchange = fixed(not_implemented(message));
     }
-    if (expected_payload) {
-        exchange = std::make_unique<PayloadHashExchange>(std::move(exchange), *expected_payload, request);
+    if (payload.expected) {
+        exchange = std::make_unique<PayloadHashExchange>(std::move(exchange), *payload.expected, request);
+    }
+    if (payload.streaming) {
+        // The handler sees the decoded body.
+        auto wrapped = aws_chunked::wrap(std::move(exchange), *payload.streaming, request);
+        if (auto *error = std::get_if<S3Error>(&wrapped)) return fixed(*error);
+        exchange = std::get<std::unique_ptr<http::Exchange>>(std::move(wrapped));
     }
     return exchange;
 }

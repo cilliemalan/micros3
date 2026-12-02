@@ -4,7 +4,6 @@
 #include "micros3/handlers.h"
 
 #include <iostream>
-#include <tuple>
 
 namespace micros3::handlers {
 
@@ -16,25 +15,33 @@ std::string_view as_view(const void *data, std::size_t size) {
 
 } // namespace
 
-std::variant<ExpectedDigests, S3Error> expected_digests(const http::Request &request) {
-    for (const char *name : {"x-amz-checksum-crc32c", "x-amz-checksum-crc64nvme", "x-amz-checksum-sha1"}) {
-        if (request.header(name)) return not_implemented(std::string("The ") + name + " header is not implemented.");
+std::variant<ExpectedChecksum, S3Error> parse_checksum(digest::ChecksumAlgorithm algorithm, std::string_view value) {
+    auto decoded = digest::base64_decode(value);
+    if (!decoded || decoded->size() != digest::checksum_size(algorithm)) {
+        return S3Error{400, "InvalidRequest",
+                       "Value for " + std::string(digest::checksum_header(algorithm)) + " header is invalid."};
     }
+    return ExpectedChecksum{algorithm, std::move(*decoded)};
+}
+
+S3Error checksum_mismatch(digest::ChecksumAlgorithm algorithm) {
+    return bad_digest("The " + std::string(digest::checksum_name(algorithm)) +
+                      " you specified did not match the calculated checksum.");
+}
+
+std::variant<ExpectedDigests, S3Error> expected_digests(const http::Request &request) {
     ExpectedDigests out;
     if (auto value = request.header("content-md5")) {
         auto decoded = digest::base64_decode(*value);
         if (!decoded || decoded->size() != 16) return invalid_digest();
         out.md5 = std::move(*decoded);
     }
-    for (auto [name, size, target] : {std::tuple{"x-amz-checksum-crc32", std::size_t{4}, &out.crc32},
-                                      std::tuple{"x-amz-checksum-sha256", std::size_t{32}, &out.sha256}}) {
-        const auto value = request.header(name);
+    for (digest::ChecksumAlgorithm algorithm : digest::kChecksumAlgorithms) {
+        const auto value = request.header(digest::checksum_header(algorithm));
         if (!value) continue;
-        auto decoded = digest::base64_decode(*value);
-        if (!decoded || decoded->size() != size) {
-            return S3Error{400, "InvalidRequest", std::string("Value for ") + name + " header is invalid."};
-        }
-        *target = std::move(*decoded);
+        auto parsed = parse_checksum(algorithm, *value);
+        if (auto *e = std::get_if<S3Error>(&parsed)) return *e;
+        out.checksums.push_back(std::get<ExpectedChecksum>(std::move(parsed)));
     }
     return out;
 }
@@ -52,7 +59,9 @@ std::optional<S3Error> check_object_request(const http::Request &request, const 
 }
 
 std::optional<S3Error> check_content_length(const Store &store, const http::Request &request) {
-    const auto value = request.header("content-length");
+    // An aws-chunked body declares its decoded length separately.
+    auto value = request.header("x-amz-decoded-content-length");
+    if (!value) value = request.header("content-length");
     if (!value || value->empty()) return std::nullopt;
     std::uint64_t length = 0;
     for (char c : *value) {
@@ -69,8 +78,7 @@ StagedBodyExchange::StagedBodyExchange(Store &store, const http::Request &reques
     request_.method = request.method;
     request_.path = request.path;
     request_.request_id = request.request_id;
-    if (expected_.crc32) crc32_.emplace();
-    if (expected_.sha256) sha256_.emplace();
+    for (const ExpectedChecksum &checksum : expected_.checksums) checksums_.emplace_back(checksum.algorithm);
 }
 
 void StagedBodyExchange::on_data(std::string_view chunk) {
@@ -83,8 +91,7 @@ void StagedBodyExchange::on_data(std::string_view chunk) {
         return;
     }
     md5_.update(chunk);
-    if (crc32_) crc32_->update(chunk);
-    if (sha256_) sha256_->update(chunk);
+    for (digest::Checksum &checksum : checksums_) checksum.update(chunk);
     try {
         blob_.write(chunk);
     } catch (const std::exception &e) {
@@ -102,19 +109,13 @@ http::Response StagedBodyExchange::on_end() {
         blob_.discard();
         return error(bad_digest());
     }
-    if (crc32_) {
-        crc32_result_ = crc32_->bytes();
-        if (*expected_.crc32 != as_view(crc32_result_->data(), crc32_result_->size())) {
+    for (std::size_t i = 0; i < checksums_.size(); ++i) {
+        const ExpectedChecksum &expected = expected_.checksums[i];
+        if (checksums_[i].finish() != expected.value) {
             blob_.discard();
-            return error(bad_digest("The CRC32 you specified did not match the calculated checksum."));
+            return error(checksum_mismatch(expected.algorithm));
         }
-    }
-    if (sha256_) {
-        sha256_result_ = sha256_->finish();
-        if (*expected_.sha256 != as_view(sha256_result_->data(), sha256_result_->size())) {
-            blob_.discard();
-            return error(bad_digest("The SHA256 you specified did not match the calculated checksum."));
-        }
+        results_.push_back(expected);
     }
     return commit(blob_, md5);
 }
@@ -122,8 +123,10 @@ http::Response StagedBodyExchange::on_end() {
 void StagedBodyExchange::on_abort() { blob_.discard(); }
 
 void StagedBodyExchange::add_checksum_headers(http::Response &response) const {
-    if (crc32_result_) response.set_header("x-amz-checksum-crc32", digest::base64_encode(*crc32_result_));
-    if (sha256_result_) response.set_header("x-amz-checksum-sha256", digest::base64_encode(*sha256_result_));
+    for (const ExpectedChecksum &checksum : results_) {
+        response.set_header(std::string(digest::checksum_header(checksum.algorithm)),
+                            digest::base64_encode(checksum.value));
+    }
 }
 
 } // namespace micros3::handlers

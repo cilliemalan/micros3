@@ -122,3 +122,45 @@ TEST(Digest, BinaryInput) {
     EXPECT_EQ(encoded, "AP8QgA==");
     EXPECT_EQ(base64_decode(encoded), bytes);
 }
+
+TEST(Digest, ChecksumKnownVectors) {
+    // The "check" values of each CRC's catalogue entry, and FIPS 180 for SHA.
+    const std::pair<ChecksumAlgorithm, const char *> vectors[] = {
+        {ChecksumAlgorithm::Crc32, "cbf43926"},
+        {ChecksumAlgorithm::Crc32c, "e3069283"},
+        {ChecksumAlgorithm::Crc64Nvme, "ae8b14860a799888"},
+        {ChecksumAlgorithm::Sha1, "f7c3bc1d808e04732adf679965ccc34ca7ae3441"},
+        {ChecksumAlgorithm::Sha256, "15e2b0d3c33891ebb0f1ef609ec419420c20e320ce94c65fbc8c3312448eb225"},
+    };
+    for (const auto &[algorithm, expected] : vectors) {
+        const std::string sum = checksum(algorithm, "123456789");
+        EXPECT_EQ(sum.size(), checksum_size(algorithm)) << checksum_name(algorithm);
+        EXPECT_EQ(hex(sum.data(), sum.size()), expected) << checksum_name(algorithm);
+    }
+    EXPECT_EQ(hex(checksum(ChecksumAlgorithm::Sha1, "abc").data(), 20), "a9993e364706816aba3e25717850c26c9cd0d89d");
+    for (ChecksumAlgorithm algorithm : {ChecksumAlgorithm::Crc32, ChecksumAlgorithm::Crc32c,
+                                        ChecksumAlgorithm::Crc64Nvme}) {
+        EXPECT_EQ(checksum(algorithm, ""), std::string(checksum_size(algorithm), '\0')) << checksum_name(algorithm);
+    }
+}
+
+TEST(Digest, ChecksumStreamsAndMoves) {
+    for (ChecksumAlgorithm algorithm : kChecksumAlgorithms) {
+        Checksum c(algorithm);
+        c.update("1234");
+        Checksum moved = std::move(c);
+        moved.update("");
+        moved.update("56789");
+        EXPECT_EQ(moved.finish(), checksum(algorithm, "123456789")) << checksum_name(algorithm);
+    }
+}
+
+TEST(Digest, ChecksumHeaders) {
+    for (ChecksumAlgorithm algorithm : kChecksumAlgorithms) {
+        EXPECT_EQ(checksum_from_header(checksum_header(algorithm)), algorithm);
+    }
+    EXPECT_EQ(checksum_header(ChecksumAlgorithm::Crc64Nvme), "x-amz-checksum-crc64nvme");
+    EXPECT_EQ(checksum_from_header("X-Amz-Checksum-CRC32C"), ChecksumAlgorithm::Crc32c);
+    EXPECT_FALSE(checksum_from_header("x-amz-checksum-md5"));
+    EXPECT_FALSE(checksum_from_header("x-amz-checksum-crc3"));
+}

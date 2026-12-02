@@ -88,16 +88,48 @@ std::string authorization_header(const http::Request &request, const Credentials
 // Compares two strings in time that depends only on their lengths.
 bool constant_time_equal(std::string_view a, std::string_view b);
 
+// x-amz-content-sha256 values for an aws-chunked body.
+inline constexpr std::string_view kStreamingSigned = "STREAMING-AWS4-HMAC-SHA256-PAYLOAD";
+inline constexpr std::string_view kStreamingSignedTrailer = "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER";
+inline constexpr std::string_view kStreamingUnsignedTrailer = "STREAMING-UNSIGNED-PAYLOAD-TRAILER";
+
+// How an aws-chunked body is encoded and signed.
+// See https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-streaming.html
+// and https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-streaming-trailers.html
+struct Streaming {
+    bool signed_chunks = false; // each chunk carries a chunk-signature
+    bool trailer = false;       // trailing headers follow the last chunk
+    // For signed chunks: the signing key, x-amz-date and credential scope of
+    // the request, and its signature, which seeds the chain of chunk signatures.
+    digest::Sha256Digest key{};
+    std::string amz_date;
+    std::string scope;
+    std::string seed_signature;
+};
+
+// The signature of a chunk whose data hashes to `chunk_hash`, following the
+// chunk (or the request) signed with `previous`.
+std::string chunk_signature(const Streaming &streaming, std::string_view previous,
+                            const digest::Sha256Digest &chunk_hash);
+
+// The signature of the trailing headers, following the final chunk signed with
+// `previous`. `trailers` is each header as `name:value\n`, in order.
+std::string trailer_signature(const Streaming &streaming, std::string_view previous, std::string_view trailers);
+
 // What the body must hash to once authentication has passed.
 struct PayloadCheck {
-    // The SHA-256 the body must have, or nullopt for UNSIGNED-PAYLOAD.
+    // The SHA-256 the body must have, or nullopt for UNSIGNED-PAYLOAD and
+    // streaming bodies.
     std::optional<digest::Sha256Digest> expected;
+    // Set for an aws-chunked body (x-amz-content-sha256 STREAMING-...).
+    std::optional<Streaming> streaming;
 };
 
 // Authenticates `request` against the one configured credential pair.
 // Errors: AccessDenied (missing signature or date), InvalidAccessKeyId,
 // SignatureDoesNotMatch (403); AuthorizationHeaderMalformed, InvalidRequest
-// and InvalidArgument (400); NotImplemented (501) for streaming payloads.
+// and InvalidArgument (400); NotImplemented (501) for a streaming payload
+// other than the three above (SigV4a).
 std::variant<PayloadCheck, S3Error> authenticate(const http::Request &request, const Credentials &credentials);
 
 // The error for a body whose SHA-256 differs from x-amz-content-sha256.

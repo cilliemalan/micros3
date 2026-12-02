@@ -14,6 +14,7 @@
 #include <string>
 #include <string_view>
 #include <variant>
+#include <vector>
 
 namespace micros3::handlers {
 
@@ -73,17 +74,28 @@ http::Response complete_multipart_upload(Store &store, const http::Request &requ
                                          std::string_view body);
 http::Response abort_multipart_upload(Store &store, const http::Request &request, const router::Route &route);
 
-// The digests a streamed body must match, decoded from the Content-MD5,
-// x-amz-checksum-crc32 and x-amz-checksum-sha256 headers.
-struct ExpectedDigests {
-    std::optional<std::string> md5;
-    std::optional<std::string> crc32;
-    std::optional<std::string> sha256;
+// A checksum a body must match: the algorithm and the raw expected bytes.
+struct ExpectedChecksum {
+    digest::ChecksumAlgorithm algorithm;
+    std::string value;
 };
 
-// Reads the expected digests of a request. A malformed value is an error, as
-// is a checksum algorithm other than CRC32 and SHA-256 (NotImplemented).
+// The digests a streamed body must match, decoded from the Content-MD5 and
+// x-amz-checksum-* headers.
+struct ExpectedDigests {
+    std::optional<std::string> md5;
+    std::vector<ExpectedChecksum> checksums;
+};
+
+// Reads the expected digests of a request. A malformed value is an error.
 std::variant<ExpectedDigests, S3Error> expected_digests(const http::Request &request);
+
+// Decodes the base64 value of a checksum header or trailer. A malformed value,
+// or one of the wrong size, is InvalidRequest.
+std::variant<ExpectedChecksum, S3Error> parse_checksum(digest::ChecksumAlgorithm algorithm, std::string_view value);
+
+// BadDigest for a checksum that did not match.
+S3Error checksum_mismatch(digest::ChecksumAlgorithm algorithm);
 
 // Streams a request body into staging/, hashing it as it arrives. Once the
 // body is complete and matches the expected digests, commit() decides what
@@ -112,10 +124,8 @@ private:
     ExpectedDigests expected_;
     objects::StagedBlob blob_;
     digest::Md5 md5_;
-    std::optional<digest::Crc32> crc32_;
-    std::optional<digest::Sha256> sha256_;
-    std::optional<std::array<std::uint8_t, 4>> crc32_result_;
-    std::optional<digest::Sha256Digest> sha256_result_;
+    std::vector<digest::Checksum> checksums_; // one for each of expected_.checksums
+    std::vector<ExpectedChecksum> results_;   // the checksums, once they matched
     std::uint64_t max_bytes_;
     std::uint64_t received_ = 0;
     bool failed_ = false;
@@ -135,7 +145,8 @@ inline S3Error entity_too_large() {
     return {400, "EntityTooLarge", "Your proposed upload exceeds the maximum allowed object size."};
 }
 
-// EntityTooLarge when the request's Content-Length exceeds the store's limit.
+// EntityTooLarge when the request's x-amz-decoded-content-length (for an
+// aws-chunked body), or else its Content-Length, exceeds the store's limit.
 // A chunked body has no Content-Length, so StagedBodyExchange counts it too.
 std::optional<S3Error> check_content_length(const Store &store, const http::Request &request);
 
@@ -147,8 +158,8 @@ inline S3Error key_too_long() { return {400, "KeyTooLongError", "Your key is too
 std::optional<S3Error> check_object_request(const http::Request &request, const router::Route &route,
                                             const http::Headers &metadata);
 
-// Checks Content-MD5 and the CRC32 and SHA-256 checksum headers, when present,
-// against a buffered body. Other checksum algorithms are not checked.
+// Checks Content-MD5 and the x-amz-checksum-* headers, when present, against a
+// buffered body.
 std::optional<S3Error> check_body_digests(const http::Request &request, std::string_view body);
 
 // A 200 response with an XML body.

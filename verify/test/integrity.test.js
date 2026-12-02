@@ -7,11 +7,38 @@ import { S3Client } from '@aws-sdk/client-s3';
 import checks, { crc32Base64, etagOf } from '../checks/integrity.js';
 import objectChecks from '../checks/object.js';
 
-const names = ['Object ETags are MD5 digests', 'PutObject validates Content-MD5', 'PutObject validates checksums'];
+const names = ['Object ETags are MD5 digests', 'PutObject validates Content-MD5', 'PutObject validates checksums',
+  'PutObject accepts aws-chunked streams'];
 const run = name => checks.find(check => check.name === name).run;
 
 const errorXml = code => `<?xml version="1.0" encoding="UTF-8"?>\n<Error><Code>${code}</Code><Message>failed</Message><RequestId>request</RequestId></Error>`;
 const digest = (algorithm, body) => createHash(algorithm).update(body).digest('base64');
+
+// Decodes an unsigned aws-chunked body: `<hex size>\r\n<data>\r\n`... then
+// `0\r\n`, trailer lines and `\r\n`. Returns { body, trailers }.
+function decodeAwsChunked(raw) {
+  const pieces = [];
+  const trailers = {};
+  let at = 0;
+  const line = () => {
+    const end = raw.indexOf('\r\n', at);
+    assert.ok(end >= 0, 'aws-chunked line');
+    const text = raw.subarray(at, end).toString('latin1');
+    at = end + 2;
+    return text;
+  };
+  for (;;) {
+    const size = parseInt(line().split(';')[0], 16);
+    if (size === 0) break;
+    pieces.push(raw.subarray(at, at + size));
+    at += size + 2;
+  }
+  for (let text = line(); text !== ''; text = line()) {
+    const colon = text.indexOf(':');
+    trailers[text.slice(0, colon).toLowerCase()] = text.slice(colon + 1).trim();
+  }
+  return { body: Buffer.concat(pieces), trailers };
+}
 
 // A minimal path-style S3 service over HTTP, so requests pass through the real
 // SDK's serialization, signing and checksum middleware. `options.hook(request,
@@ -25,6 +52,7 @@ async function s3Fixture(t, options = {}) {
     return {
       etag: object.etag, 'content-type': object.type ?? 'binary/octet-stream', 'last-modified': new Date(0).toUTCString(),
       ...(object.sse && { 'x-amz-server-side-encryption': object.sse }),
+      ...(object.encoding && { 'content-encoding': object.encoding }),
       ...object.checksums,
     };
   }
@@ -69,6 +97,13 @@ async function s3Fixture(t, options = {}) {
         body: `<?xml version="1.0" encoding="UTF-8"?>\n<CopyObjectResult><ETag>${object.etag}</ETag><LastModified>2024-01-02T00:00:00.000Z</LastModified></CopyObjectResult>` };
     }
     if (request.method === 'PUT') {
+      let trailers = {};
+      let type = headers['content-encoding'];
+      if (/aws-chunked/.test(headers['content-encoding'] ?? '') && !options.rawChunked) {
+        ({ body, trailers } = decodeAwsChunked(body));
+        type = headers['content-encoding'].split(',').filter(c => c.trim() !== 'aws-chunked').join(',') || undefined;
+        if (options.keepAwsChunked) type = headers['content-encoding'];
+      }
       const md5 = headers['content-md5'];
       if (md5 !== undefined && !options.ignoreMd5) {
         if (Buffer.from(md5, 'base64').length !== 16) return fail(400, 'InvalidDigest');
@@ -76,12 +111,12 @@ async function s3Fixture(t, options = {}) {
       }
       const checksums = {};
       for (const [name, calculate] of [['crc32', crc32Base64], ['sha256', b => digest('sha256', b)]]) {
-        const value = headers[`x-amz-checksum-${name}`];
+        const value = headers[`x-amz-checksum-${name}`] ?? trailers[`x-amz-checksum-${name}`];
         if (value === undefined) continue;
         if (value !== calculate(body) && !options.ignoreChecksums) return fail(400, 'BadDigest');
         checksums[`x-amz-checksum-${name}`] = value;
       }
-      const object = { body, type: headers['content-type'], etag: etag(body), sse: headers['x-amz-server-side-encryption'], checksums };
+      const object = { body, type: headers['content-type'], encoding: type, etag: etag(body), sse: headers['x-amz-server-side-encryption'], checksums };
       objects.set(key, object);
       return { statusCode: 200, headers: { etag: object.etag, ...(object.sse && { 'x-amz-server-side-encryption': object.sse }), ...checksums } };
     }
@@ -194,5 +229,30 @@ test('checksum check detects missing validation, unreported checksums and cleans
     const { client, service } = await s3Fixture(t, options);
     await assert.rejects(run(names[2])({ client }), pattern, label);
     assert.equal(service.buckets.size, 0, label);
+  }
+});
+
+test('streaming check detects bodies stored encoded, unreported checksums and aws-chunked encodings', async t => {
+  const cases = [
+    ['stored encoded', { rawChunked: true }, /ETag must be the quoted MD5 of the decoded content/],
+    ['unreported CRC32', { hook: (request, reply) => { if (request.method === 'PUT') delete reply.headers['x-amz-checksum-crc32']; } }, /stream ChecksumCRC32/],
+    ['stored aws-chunked', { keepAwsChunked: true }, /ContentEncoding/],
+    ['rejected', { hook: (request, reply) => { if (request.method === 'PUT' && request.headers['x-amz-trailer']) Object.assign(reply, { statusCode: 501, headers: {}, body: errorXml('NotImplemented') }); } }, /NotImplemented|501/],
+  ];
+  for (const [label, options, pattern] of cases) {
+    const { client, service } = await s3Fixture(t, options);
+    await assert.rejects(run(names[3])({ client }), pattern, label);
+    assert.equal(service.buckets.size, 0, label);
+  }
+});
+
+test('streaming check sends aws-chunked bodies with a trailing checksum', async t => {
+  const { client, service } = await s3Fixture(t);
+  await run(names[3])({ client });
+  const streamed = service.requests.filter(r => r.method === 'PUT' && r.headers['x-amz-trailer']);
+  assert.equal(streamed.length, 4);
+  for (const request of streamed) {
+    assert.equal(request.headers['x-amz-content-sha256'], 'STREAMING-UNSIGNED-PAYLOAD-TRAILER');
+    assert.match(request.headers['content-encoding'], /aws-chunked/);
   }
 });

@@ -38,7 +38,7 @@ What the checks assert, by area:
 | Multipart | create/upload-part/list-parts/list-multipart-uploads/complete/abort/multipart-cleanup .js | Upload lifecycle, part numbering, EntityTooSmall, NoSuchUpload, pagination of listings, cleanup verified by listing again |
 | CORS | cors.js, cors-behavior.js | Config CRUD, rule order (first match wins), wildcard origins and headers, OPTIONS preflight (403 when rejected), CORS headers on signed GET/HEAD/PUT |
 | Encryption | encryption.js | GetBucketEncryption returns one SSE-S3 (AES256) rule with no KMS key and no Bucket Key |
-| Integrity | integrity.js | ETags are MD5 for single-part uploads, copies and SSE-S3 objects; Content-MD5 and CRC32/SHA-256 checksums are validated (BadDigest, InvalidDigest) and a rejected upload changes nothing |
+| Integrity | integrity.js | ETags are MD5 for single-part uploads, copies and SSE-S3 objects; Content-MD5 and CRC32/SHA-256 checksums are validated (BadDigest, InvalidDigest) and a rejected upload changes nothing; stream bodies sent as `aws-chunked` with the SDK's default trailing checksum are stored decoded |
 | Conditionals | conditional.js | Date and ETag conditions on GET, HEAD and CopyObject; raw-socket HEAD has no body; 304 has no body |
 
 Two checks have hard-won details. The multipart checks accept `NoSuchBucket` or `NoSuchUpload` with status 404 when both bucket and upload are missing, because AWS does not document the precedence. Error handling must also cope with S3 returning an error inside an HTTP 200 response, such as EntityTooSmall during CompleteMultipartUpload.
@@ -82,7 +82,7 @@ Request path on the S3 port, in order:
 
 1. HTTP layer (uWebSockets) accepts the connection, completes the TLS handshake when a certificate is configured, and reads the body as a stream.
 2. Router splits the path-style URL into bucket, key and query, and selects the operation from the method and subresource (`?uploads`, `?uploadId=`, `?cors`, `?encryption`, `?location`, `?list-type=2`). Unsupported subresources and out-of-scope operations return `NotImplemented` (501).
-3. Auth checks the SigV4 header signature against the configured credentials, and checks `x-amz-content-sha256` against the SHA-256 of the body. Unsigned requests are rejected, except CORS preflight `OPTIONS`, which carries no signature.
+3. Auth checks the SigV4 header signature against the configured credentials, and checks `x-amz-content-sha256` against the SHA-256 of the body, or decodes an `aws-chunked` body and checks its chunk signatures and trailing checksums. Unsigned requests are rejected, except CORS preflight `OPTIONS`, which carries no signature.
 4. Operation handler validates the request and reads or writes the store.
 5. XML writer renders the response or error body with the S3 error code and status.
 
@@ -264,7 +264,7 @@ SQLite compares BLOBs with `memcmp`, so keys sort in UTF-8 byte order, which is 
 PutObject crash safety, in order:
 
 1. Stream the body to `staging/`, computing MD5 and any checksums as it arrives.
-2. Validate `Content-MD5` and `x-amz-checksum-*`. On mismatch, delete the staging file and return `BadDigest`.
+2. Validate `Content-MD5` and `x-amz-checksum-*` (CRC32, CRC32C, CRC64NVME, SHA-1 and SHA-256), and any trailing checksums of an `aws-chunked` body. On mismatch, delete the staging file and return `BadDigest`.
 3. `fsync` the file, then `rename` it into `blobs/`.
 4. In one transaction, upsert the `objects` row and commit with `synchronous=FULL`.
 5. Delete the replaced blob, if any.
@@ -295,6 +295,10 @@ Errors are XML with `Code`, `Message`, `Resource` and `RequestId`. The status co
 | Failed copy condition | 412 | PreconditionFailed |
 | Unsigned request, unknown access key, or wrong signature | 403 | AccessDenied, InvalidAccessKeyId, SignatureDoesNotMatch |
 | `x-amz-content-sha256` differs from the body | 400 | XAmzContentSHA256Mismatch |
+| Wrong `aws-chunked` chunk or trailer signature | 403 | SignatureDoesNotMatch |
+| Malformed `aws-chunked` body, or an unsupported `x-amz-trailer` | 400 | InvalidRequest |
+| Malformed or undeclared trailer | 400 | MalformedTrailerError |
+| `aws-chunked` body cut short, or not of its `x-amz-decoded-content-length` | 400 | IncompleteBody |
 | Range not satisfiable | 416 | InvalidRange |
 | Conditional write (`If-None-Match` on PutObject or CompleteMultipartUpload) | 501 | NotImplemented |
 | Out-of-scope subresource or operation | 501 | NotImplemented |
@@ -320,6 +324,7 @@ Every request except CORS preflight `OPTIONS` must carry a SigV4 signature in th
 - Credentials come from `MICROS3_ACCESS_KEY_ID` and `MICROS3_SECRET_ACCESS_KEY` (default `test` and `test`). There is one credential pair. Its secret is never printed or logged.
 - Missing signature: 403 `AccessDenied`. Unknown access key: 403 `InvalidAccessKeyId`. Wrong signature: 403 `SignatureDoesNotMatch`.
 - `x-amz-content-sha256` is compared with the SHA-256 of the streamed body, which is computed during the upload. A mismatch returns 400 `XAmzContentSHA256Mismatch`, and the staged body is deleted.
+- Streaming (`aws-chunked`) bodies are accepted with `x-amz-content-sha256` set to `STREAMING-AWS4-HMAC-SHA256-PAYLOAD`, `STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER` or `STREAMING-UNSIGNED-PAYLOAD-TRAILER`, as recent AWS SDKs send them by default. `lib/aws_chunked.cpp` decodes the body as it arrives and hands the operation the decoded bytes, so PutObject and UploadPart store the decoded content and its MD5 ETag. Each chunk signature is checked against the chain that starts at the request signature, and a signed trailer against its `x-amz-trailer-signature`. The checksums `x-amz-trailer` declares (CRC32, CRC32C, CRC64NVME, SHA-1 or SHA-256) are verified against the decoded body and echoed in the response, `x-amz-decoded-content-length` must match the decoded length and counts against the size limit, and `aws-chunked` is dropped from the stored `Content-Encoding`. Any failure discards the staged body. SigV4a (`STREAMING-AWS4-ECDSA-P256-SHA256-PAYLOAD`) returns 501 `NotImplemented`.
 - Query-string (presigned) signing is not accepted in this version. `verify` does not use presigned URLs.
 - OPTIONS preflight is accepted without a signature, and its CORS rules are checked as described below.
 

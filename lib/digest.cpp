@@ -4,6 +4,7 @@
 #include <openssl/hmac.h>
 #include <zlib.h>
 
+#include <array>
 #include <limits>
 #include <stdexcept>
 
@@ -89,6 +90,158 @@ void Crc32::update(const void *data, std::size_t size) {
 std::array<std::uint8_t, 4> Crc32::bytes() const {
     return {static_cast<std::uint8_t>(crc_ >> 24), static_cast<std::uint8_t>(crc_ >> 16),
             static_cast<std::uint8_t>(crc_ >> 8), static_cast<std::uint8_t>(crc_)};
+}
+
+namespace {
+
+// Table-driven reflected CRCs: CRC-32C (Castagnoli) and CRC-64/NVME.
+template <typename T, T Polynomial> struct ReflectedCrc {
+    static const std::array<T, 256> &table() {
+        static const std::array<T, 256> t = [] {
+            std::array<T, 256> out{};
+            for (std::size_t n = 0; n < 256; ++n) {
+                T c = static_cast<T>(n);
+                for (int k = 0; k < 8; ++k) c = (c & 1) ? static_cast<T>(Polynomial ^ (c >> 1)) : static_cast<T>(c >> 1);
+                out[n] = c;
+            }
+            return out;
+        }();
+        return t;
+    }
+    // `crc` is the register (initially all ones, complemented at the end).
+    static T update(T crc, const void *data, std::size_t size) {
+        const auto &t = table();
+        auto *p = static_cast<const std::uint8_t *>(data);
+        for (std::size_t i = 0; i < size; ++i) crc = t[(crc ^ p[i]) & 0xff] ^ (crc >> 8);
+        return crc;
+    }
+};
+
+using Crc32c = ReflectedCrc<std::uint32_t, 0x82F63B78u>;
+using Crc64Nvme = ReflectedCrc<std::uint64_t, 0x9A6C9329AC4BC9B5ull>;
+
+template <typename T> std::string big_endian(T value) {
+    std::string out(sizeof(T), '\0');
+    for (std::size_t i = 0; i < sizeof(T); ++i) {
+        out[i] = static_cast<char>(value >> (8 * (sizeof(T) - 1 - i)));
+    }
+    return out;
+}
+
+} // namespace
+
+std::string_view checksum_name(ChecksumAlgorithm algorithm) {
+    switch (algorithm) {
+    case ChecksumAlgorithm::Crc32: return "CRC32";
+    case ChecksumAlgorithm::Crc32c: return "CRC32C";
+    case ChecksumAlgorithm::Crc64Nvme: return "CRC64NVME";
+    case ChecksumAlgorithm::Sha1: return "SHA1";
+    case ChecksumAlgorithm::Sha256: return "SHA256";
+    }
+    return "";
+}
+
+std::string_view checksum_header(ChecksumAlgorithm algorithm) {
+    switch (algorithm) {
+    case ChecksumAlgorithm::Crc32: return "x-amz-checksum-crc32";
+    case ChecksumAlgorithm::Crc32c: return "x-amz-checksum-crc32c";
+    case ChecksumAlgorithm::Crc64Nvme: return "x-amz-checksum-crc64nvme";
+    case ChecksumAlgorithm::Sha1: return "x-amz-checksum-sha1";
+    case ChecksumAlgorithm::Sha256: return "x-amz-checksum-sha256";
+    }
+    return "";
+}
+
+std::optional<ChecksumAlgorithm> checksum_from_header(std::string_view name) {
+    for (ChecksumAlgorithm algorithm : kChecksumAlgorithms) {
+        const std::string_view header = checksum_header(algorithm);
+        if (header.size() != name.size()) continue;
+        bool same = true;
+        for (std::size_t i = 0; i < name.size() && same; ++i) {
+            const char c = name[i] >= 'A' && name[i] <= 'Z' ? static_cast<char>(name[i] - 'A' + 'a') : name[i];
+            same = c == header[i];
+        }
+        if (same) return algorithm;
+    }
+    return std::nullopt;
+}
+
+std::size_t checksum_size(ChecksumAlgorithm algorithm) {
+    switch (algorithm) {
+    case ChecksumAlgorithm::Crc32:
+    case ChecksumAlgorithm::Crc32c: return 4;
+    case ChecksumAlgorithm::Crc64Nvme: return 8;
+    case ChecksumAlgorithm::Sha1: return 20;
+    case ChecksumAlgorithm::Sha256: return 32;
+    }
+    return 0;
+}
+
+struct Checksum::State {
+    std::uint64_t crc = 0;
+    EVP_MD_CTX *ctx = nullptr;
+    ~State() { EVP_MD_CTX_free(ctx); }
+};
+
+Checksum::Checksum(ChecksumAlgorithm algorithm) : algorithm_(algorithm), state_(std::make_unique<State>()) {
+    switch (algorithm) {
+    case ChecksumAlgorithm::Crc32: break;
+    case ChecksumAlgorithm::Crc32c: state_->crc = 0xFFFFFFFFu; break;
+    case ChecksumAlgorithm::Crc64Nvme: state_->crc = ~std::uint64_t{0}; break;
+    case ChecksumAlgorithm::Sha1: state_->ctx = new_digest(EVP_sha1(), "SHA-1"); break;
+    case ChecksumAlgorithm::Sha256: state_->ctx = new_digest(EVP_sha256(), "SHA-256"); break;
+    }
+}
+
+Checksum::~Checksum() = default;
+Checksum::Checksum(Checksum &&) noexcept = default;
+Checksum &Checksum::operator=(Checksum &&) noexcept = default;
+
+void Checksum::update(const void *data, std::size_t size) {
+    switch (algorithm_) {
+    case ChecksumAlgorithm::Crc32: {
+        auto *p = static_cast<const Bytef *>(data);
+        std::uint32_t crc = static_cast<std::uint32_t>(state_->crc);
+        while (size > 0) {
+            const uInt n = size > std::numeric_limits<uInt>::max() ? std::numeric_limits<uInt>::max()
+                                                                     : static_cast<uInt>(size);
+            crc = static_cast<std::uint32_t>(::crc32(crc, p, n));
+            p += n;
+            size -= n;
+        }
+        state_->crc = crc;
+        break;
+    }
+    case ChecksumAlgorithm::Crc32c:
+        state_->crc = Crc32c::update(static_cast<std::uint32_t>(state_->crc), data, size);
+        break;
+    case ChecksumAlgorithm::Crc64Nvme: state_->crc = Crc64Nvme::update(state_->crc, data, size); break;
+    case ChecksumAlgorithm::Sha1:
+    case ChecksumAlgorithm::Sha256: update_digest(state_->ctx, data, size); break;
+    }
+}
+
+std::string Checksum::finish() {
+    switch (algorithm_) {
+    case ChecksumAlgorithm::Crc32: return big_endian(static_cast<std::uint32_t>(state_->crc));
+    case ChecksumAlgorithm::Crc32c: return big_endian(static_cast<std::uint32_t>(~state_->crc));
+    case ChecksumAlgorithm::Crc64Nvme: return big_endian(~state_->crc);
+    case ChecksumAlgorithm::Sha1: {
+        const auto d = finish_digest<20>(state_->ctx);
+        return std::string(reinterpret_cast<const char *>(d.data()), d.size());
+    }
+    case ChecksumAlgorithm::Sha256: {
+        const auto d = finish_digest<32>(state_->ctx);
+        return std::string(reinterpret_cast<const char *>(d.data()), d.size());
+    }
+    }
+    return {};
+}
+
+std::string checksum(ChecksumAlgorithm algorithm, std::string_view data) {
+    Checksum c(algorithm);
+    c.update(data);
+    return c.finish();
 }
 
 Md5Digest md5(std::string_view data) {

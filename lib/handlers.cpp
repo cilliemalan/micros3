@@ -20,26 +20,13 @@ std::optional<S3Error> check_body_digests(const http::Request &request, std::str
         const auto md5 = digest::md5(body);
         if (*decoded != std::string_view(reinterpret_cast<const char *>(md5.data()), md5.size())) return bad_digest();
     }
-    if (auto value = request.header("x-amz-checksum-crc32")) {
-        auto decoded = digest::base64_decode(*value);
-        if (!decoded || decoded->size() != 4) {
-            return S3Error{400, "InvalidRequest", "Value for x-amz-checksum-crc32 header is invalid."};
-        }
-        digest::Crc32 crc;
-        crc.update(body);
-        const auto bytes = crc.bytes();
-        if (*decoded != std::string_view(reinterpret_cast<const char *>(bytes.data()), bytes.size())) {
-            return bad_digest("The CRC32 you specified did not match the calculated checksum.");
-        }
-    }
-    if (auto value = request.header("x-amz-checksum-sha256")) {
-        auto decoded = digest::base64_decode(*value);
-        if (!decoded || decoded->size() != 32) {
-            return S3Error{400, "InvalidRequest", "Value for x-amz-checksum-sha256 header is invalid."};
-        }
-        const auto sha = digest::sha256(body);
-        if (*decoded != std::string_view(reinterpret_cast<const char *>(sha.data()), sha.size())) {
-            return bad_digest("The SHA256 you specified did not match the calculated checksum.");
+    for (digest::ChecksumAlgorithm algorithm : digest::kChecksumAlgorithms) {
+        const auto value = request.header(digest::checksum_header(algorithm));
+        if (!value) continue;
+        auto expected = parse_checksum(algorithm, *value);
+        if (auto *e = std::get_if<S3Error>(&expected)) return *e;
+        if (digest::checksum(algorithm, body) != std::get<ExpectedChecksum>(expected).value) {
+            return checksum_mismatch(algorithm);
         }
     }
     return std::nullopt;

@@ -35,7 +35,7 @@ It is meant to implement these operations with basic support:
   - [x] GetBucketEncryption
 
 ### Supported features
-bucket creation, listing and deletion; object upload, download, copy and deletion; object listing; multipart uploads; bucket CORS; single-range GET and HEAD; MD5 ETags for single-part objects; `Content-MD5` and CRC32/SHA-256 checksum validation on upload.
+bucket creation, listing and deletion; object upload, download, copy and deletion; object listing; multipart uploads; bucket CORS; single-range GET and HEAD; MD5 ETags for single-part objects; `Content-MD5` and CRC32, CRC32C, CRC64NVME, SHA-1 and SHA-256 checksum validation on upload; streaming (`aws-chunked`) uploads with signed or unsigned chunks and trailing checksums, as AWS SDKs send them by default.
 
 ### Conditional requests
 GetObject and HeadObject support `If-Match`, `If-None-Match`, `If-Modified-Since`

@@ -1,9 +1,9 @@
 #pragma once
 
-// Hashes, HMAC, CRC32 and base64, wrapping OpenSSL and zlib.
+// Hashes, HMAC, CRCs and base64, wrapping OpenSSL and zlib.
 //
-// The streaming classes (Md5, Sha256, Crc32) let a request body be hashed as
-// it arrives, without buffering it.
+// The streaming classes (Md5, Sha256, Crc32, Checksum) let a request body be
+// hashed as it arrives, without buffering it.
 
 #include <array>
 #include <cstddef>
@@ -63,6 +63,46 @@ public:
 private:
     std::uint32_t crc_ = 0;
 };
+
+// The algorithms of S3's x-amz-checksum-* headers.
+enum class ChecksumAlgorithm { Crc32, Crc32c, Crc64Nvme, Sha1, Sha256 };
+
+inline constexpr ChecksumAlgorithm kChecksumAlgorithms[] = {ChecksumAlgorithm::Crc32, ChecksumAlgorithm::Crc32c,
+                                                            ChecksumAlgorithm::Crc64Nvme, ChecksumAlgorithm::Sha1,
+                                                            ChecksumAlgorithm::Sha256};
+
+// The algorithm's name as S3 writes it in messages: "CRC32", "CRC64NVME", ...
+std::string_view checksum_name(ChecksumAlgorithm algorithm);
+// The header that carries the checksum, lower case: "x-amz-checksum-crc32".
+std::string_view checksum_header(ChecksumAlgorithm algorithm);
+// The algorithm whose header is `name` (compared case-insensitively).
+std::optional<ChecksumAlgorithm> checksum_from_header(std::string_view name);
+// The checksum's size in bytes: 4, 4, 8, 20 or 32.
+std::size_t checksum_size(ChecksumAlgorithm algorithm);
+
+// A streaming checksum in any of S3's algorithms. finish() returns the raw
+// bytes (big-endian for the CRCs), which S3's headers carry in base64.
+class Checksum {
+public:
+    explicit Checksum(ChecksumAlgorithm algorithm);
+    ~Checksum();
+    Checksum(Checksum &&) noexcept;
+    Checksum &operator=(Checksum &&) noexcept;
+
+    ChecksumAlgorithm algorithm() const { return algorithm_; }
+    void update(const void *data, std::size_t size);
+    void update(std::string_view data) { update(data.data(), data.size()); }
+    // Returns the checksum. The object must not be updated afterwards.
+    std::string finish();
+
+private:
+    struct State;
+    ChecksumAlgorithm algorithm_;
+    std::unique_ptr<State> state_;
+};
+
+// The checksum of `data` in `algorithm`, as raw bytes.
+std::string checksum(ChecksumAlgorithm algorithm, std::string_view data);
 
 Md5Digest md5(std::string_view data);
 Sha256Digest sha256(std::string_view data);

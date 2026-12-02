@@ -1,4 +1,5 @@
 add_library(libmicros3 STATIC
+    aws_chunked.cpp
     bucket_handlers.cpp
     buckets.cpp
     clock.cpp
