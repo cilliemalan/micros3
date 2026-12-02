@@ -1,5 +1,7 @@
-# Shared helpers for the server scripts (persistence.sh, crash.sh). Source it
-# after setting `bin`. Needs curl 7.75+ (for --aws-sigv4).
+# Shared helpers for the server scripts (persistence.sh, crash.sh, ui-check.sh,
+# tls-check.sh). Source it after setting `bin`. Needs curl 7.75+ (for
+# --aws-sigv4). For HTTPS, set `scheme=https` and `cacert` to the CA file curl
+# should trust, and pass the --tls-cert and --tls-key flags to start.
 
 data=$(mktemp -d)
 pid=
@@ -16,12 +18,15 @@ fail() {
     exit 1
 }
 
+scheme=${scheme:-http}
+cacert=${cacert:-}
+
 # Starts the server on a free port (and the UI on the next one) in $data and
-# waits until it answers.
+# waits until it answers. Arguments are passed on to the server.
 start() {
     port=$(( 20000 + $(od -An -N2 -tu2 /dev/urandom) % 20000 ))
     MICROS3_ACCESS_KEY_ID=test MICROS3_SECRET_ACCESS_KEY=test \
-        "$bin" --data-dir "$data" --port "$port" --ui-port "$((port + 1))" >>"$data.log" 2>&1 &
+        "$bin" --data-dir "$data" --port "$port" --ui-port "$((port + 1))" "$@" >>"$data.log" 2>&1 &
     pid=$!
     i=0
     until s3 / -o /dev/null 2>/dev/null; do
@@ -43,6 +48,6 @@ stop() {
 s3() {
     path=$1
     shift
-    curl -sf --aws-sigv4 aws:amz:us-east-1:s3 --user test:test \
-        -H 'x-amz-content-sha256: UNSIGNED-PAYLOAD' "$@" "http://127.0.0.1:$port$path"
+    curl -sf --aws-sigv4 aws:amz:us-east-1:s3 --user test:test ${cacert:+--cacert "$cacert"} \
+        -H 'x-amz-content-sha256: UNSIGNED-PAYLOAD' "$@" "$scheme://127.0.0.1:$port$path"
 }

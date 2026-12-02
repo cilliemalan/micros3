@@ -73,8 +73,11 @@ neither. The data directory holds
 
 - `ooo/testmicros3` runs the unit and server tests.
 - `test/persistence.sh [binary]`, `test/crash.sh [binary]`,
-  `test/static-check.sh [binary]`, `test/ui-check.sh [binary]` and
-  `test/docker-check.sh [image]` check a built binary or image.
+  `test/static-check.sh [binary]`, `test/ui-check.sh [binary]`,
+  `test/tls-check.sh [--verify] [binary]` and `test/docker-check.sh [image]`
+  check a built binary or image. `tls-check.sh` and `docker-check.sh` need
+  `openssl` to make a throwaway certificate; `--verify` also runs the verifier
+  over HTTPS.
 - `cd ui && pnpm test` runs the web UI tests.
 - [verify/](verify/README.md) checks S3 compatibility against a running server:
 

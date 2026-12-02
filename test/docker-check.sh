@@ -1,7 +1,9 @@
 #!/bin/sh
 # Docker checks (docs/todo.md, "Emulator tests"): the image has no shell, runs
 # as 65532:65532, serves requests on port 3923 with /data writable, and serves
-# the web UI on port 3924.
+# the web UI on port 3924. Then a second container serves both ports over
+# HTTPS with a throwaway certificate mounted read-only and readable by 65532
+# (TLS, T7). Needs openssl.
 # Usage: test/docker-check.sh [image]   (build first: docker build -t micros3 .)
 set -eu
 image=${1:-micros3}
@@ -69,6 +71,49 @@ if [ "$(docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null)" = true ]; t
     echo "PASS: container is running with /data writable"
 else
     echo "FAIL: container is not running" >&2; fail=1
+fi
+docker rm -f "$name" >/dev/null 2>&1 || true
+
+# HTTPS: a self-signed certificate for localhost, in a directory any user can
+# read, mounted read-only and named by the two variables (TLS6).
+certs=$(mktemp -d)
+trap 'docker rm -f "$name" >/dev/null 2>&1 || true; rm -f "$ui_body"; rm -rf "$certs"' EXIT
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
+    -subj /CN=localhost -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1' \
+    -keyout "$certs/key.pem" -out "$certs/cert.pem" 2>/dev/null
+chmod 755 "$certs"
+chmod 644 "$certs/cert.pem" "$certs/key.pem"
+docker run -d --rm --name "$name" -p 127.0.0.1::3923 -p 127.0.0.1::3924 \
+    -v "$certs:/certs:ro" -e MICROS3_TLS_CERT_FILE=/certs/cert.pem -e MICROS3_TLS_KEY_FILE=/certs/key.pem \
+    "$image" >/dev/null
+port=$(docker port "$name" 3923/tcp | head -n1 | sed 's/.*://')
+ui_port=$(docker port "$name" 3924/tcp | head -n1 | sed 's/.*://')
+
+status=000
+i=0
+while [ $i -lt 50 ]; do
+    status=$(curl -s -o /dev/null -w '%{http_code}' --cacert "$certs/cert.pem" \
+        --aws-sigv4 'aws:amz:us-east-1:s3' --user test:test \
+        "https://localhost:$port/" || true)
+    [ "$status" != 000 ] && break
+    [ "$(docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null)" = true ] || break
+    i=$((i + 1)); sleep 0.1
+done
+case "$status" in
+    200) echo "PASS: signed ListBuckets answered 200 over https" ;;
+    *) echo "FAIL: signed ListBuckets over https answered $status: $(docker logs "$name" 2>&1)" >&2; fail=1 ;;
+esac
+status=$(curl -s -o "$ui_body" -w '%{http_code}' --cacert "$certs/cert.pem" "https://localhost:$ui_port/api/health" || echo 000)
+if [ "$status" = 200 ] && grep -q '"ok"' "$ui_body"; then
+    echo "PASS: UI port answers /api/health over https"
+else
+    echo "FAIL: /api/health over https answered $status" >&2; fail=1
+fi
+status=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://localhost:$port/" || true)
+if [ "$status" = 000 ]; then
+    echo "PASS: plain http gets no HTTP answer with a certificate"
+else
+    echo "FAIL: plain http answered $status with a certificate" >&2; fail=1
 fi
 
 exit $fail
